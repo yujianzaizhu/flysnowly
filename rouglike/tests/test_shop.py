@@ -124,6 +124,60 @@ class ShopTest(unittest.TestCase):
         g.step('q')
         self.assertIsNone(g.overlay)
 
+    def test_reentering_shop_keeps_same_stock(self):
+        g = Game(seed=5)
+        p = g.player
+        p.gold = 1000
+        g._open_shop()
+        ov = g.overlay
+        snapshot = [(it['name'], it['price']) for it in ov['stock']]
+        idx = next(i for i, it in enumerate(ov['stock'], 1) if it['kind'] == 'potion')
+        g.step(str(idx))
+        g.step('q')
+        self.assertIsNone(g.overlay)
+        g._open_shop()
+        self.assertEqual([(it['name'], it['price']) for it in g.overlay['stock']], snapshot)
+        self.assertTrue(g.overlay['stock'][idx - 1]['sold'])
+
+    def test_refresh_count_persists_across_visits(self):
+        g = Game(seed=5)
+        p = g.player
+        p.gold = 1000
+        g._open_shop()
+        g.step('r')
+        cost1 = SHOP_REFRESH_BASE + g.depth * 2
+        self.assertEqual(p.gold, 1000 - cost1)
+        g.step('q')
+        g._open_shop()
+        self.assertEqual(g.overlay['refreshes'], 1)
+        g.step('r')
+        self.assertEqual(p.gold, 1000 - cost1 - (cost1 + 8))
+
+    def test_new_level_gets_fresh_shop(self):
+        g = Game(seed=5)
+        p = g.player
+        p.gold = 1000
+        g._open_shop()
+        g.step('r')
+        g.step('q')
+        g.new_level(g.depth + 1)
+        self.assertIsNone(g.shop)
+        g._open_shop()
+        self.assertEqual(g.overlay['refreshes'], 0)
+        self.assertGreaterEqual(len(g.overlay['stock']), 3)
+
+    def test_cannot_buy_already_owned_skill(self):
+        g = Game(seed=5)
+        p = g.player
+        p.gold = 5000
+        g._open_shop()
+        ov = g.overlay
+        g._learn_skill('fireball')
+        ov['stock'] = [{'kind': 'skill', 'sid': 'fireball', 'name': '技能·火球术', 'desc': '', 'price': 10}]
+        g.step('1')
+        self.assertFalse(ov['stock'][0].get('sold'))
+        self.assertIn('已经学会', ov['note'])
+
 
 if __name__ == '__main__':
     unittest.main()

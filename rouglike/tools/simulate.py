@@ -134,7 +134,8 @@ def shop_action(game, ov):
         if item.get('sold') or p.gold < item['price']:
             continue
         kind = item['kind']
-        if kind == 'skill' and (len(p.skills) >= MAX_SKILLS or p.bought_skills >= SHOP_SKILL_SLOTS):
+        if kind == 'skill' and (item['sid'] in p.skills or len(p.skills) >= MAX_SKILLS
+                                or p.bought_skills >= SHOP_SKILL_SLOTS):
             continue
         if kind == 'potion' and p.potions >= 3:
             continue

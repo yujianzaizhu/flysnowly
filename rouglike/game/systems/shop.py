@@ -77,6 +77,8 @@ def purchase_block_reason(player, item):
     """返回不能购买该商品的原因; 可以购买时返回 None。"""
     if item.get('sold'):
         return '这件商品已经售出了。'
+    if item['kind'] == 'skill' and item['sid'] in player.skills:
+        return '你已经学会了这个技能。'
     if player.gold < item['price']:
         return f'金币不足! {item["name"]} 需要 {item["price"]} 金币。'
     if item['kind'] == 'skill' and (len(player.skills) >= MAX_SKILLS

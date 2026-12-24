@@ -41,6 +41,7 @@ class Game:
         self.monsters = []
         self.items = []
         self.merchant = None
+        self.shop = None
         self.overlay = None
         self.overlay_queue = deque()
         self.new_level(1)
@@ -54,6 +55,7 @@ class Game:
         self.monsters = level.monsters
         self.items = level.items
         self.merchant = level.merchant
+        self.shop = None  # 每层的商店库存独立, 进入该层后首次开店时生成
         self.explored = set()
         self.visible = set()
 
@@ -378,8 +380,15 @@ class Game:
         self._activate_next_overlay()
 
     def _open_shop(self):
-        self.overlay = {'type': OVERLAY_SHOP, 'stock': shop_sys.generate_stock(self.player, self.depth, self.rng),
-                        'refreshes': 0, 'note': ''}
+        """打开当前层的地牢商人。
+
+        同一层内库存保持不变 (已售出状态、刷新次数也会保留),
+        可以反复进出购买; 只有在商店内按 r 花金币刷新才会更换商品。
+        """
+        if self.shop is None:
+            self.shop = {'type': OVERLAY_SHOP, 'stock': shop_sys.generate_stock(self.player, self.depth, self.rng),
+                         'refreshes': 0, 'note': ''}
+        self.overlay = self.shop
 
     def _handle_shop_key(self, k, raw_key, ov):
         if k in ('q', 'e') or raw_key == 'ESC' or k in ('\r', '\n'):
