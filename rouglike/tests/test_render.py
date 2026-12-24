@@ -3,14 +3,23 @@
 
 import random
 import unittest
+from unittest import mock
 
 from game import Game
-from game.config import FLOOR, MAP_H, MAP_W, WALL, exp_for_level
+from game.config import FLOOR, MAP_H, MAP_W, SIDEBAR_W, TOP_LOG_LINES, WALL, exp_for_level
 from game.core.entities import Item
 from game.ui import render, terminal
 from game.ui.text import display_width, strip_ansi
 
-MAP_LINE_COUNT = 2 + (MAP_H + 2) + 3 + 2  # 状态栏 + 地图边框 + 日志 + 技能/提示
+MAP_LINE_COUNT = 2 + (MAP_H + 2) + TOP_LOG_LINES + 2  # 窄终端: 状态栏 + 地图边框 + 日志 + 技能/提示
+SIDE_WIDTH = MAP_W + 2 + 1 + SIDEBAR_W                # 宽终端: 地图 + 右侧栏
+
+
+def assert_panel_borders(test, frame):
+    """面板边框行宽度必须等于地图宽 (窄布局) 或 地图 + 侧栏 (宽布局)。"""
+    for line in frame.splitlines():
+        if line.startswith('|') or line.startswith('+'):
+            test.assertIn(display_width(strip_ansi(line)), (MAP_W + 2, SIDE_WIDTH), repr(line))
 
 
 def _open_arena(game, cx=10, cy=10, half=2):
@@ -30,13 +39,15 @@ class RenderTest(unittest.TestCase):
     def test_screen_layout_and_color_toggle(self):
         g = Game(seed=1)
         terminal._COLOR = False
-        plain = render.render_screen(g)
+        with mock.patch.object(render, 'terminal_width', lambda: 80):
+            plain = render.render_screen(g)
         self.assertNotIn('\x1b', plain)
         self.assertIn('@', plain)
         self.assertEqual(len(plain.splitlines()), MAP_LINE_COUNT)
 
         terminal._COLOR = True
-        colored = render.render_screen(g)
+        with mock.patch.object(render, 'terminal_width', lambda: 80):
+            colored = render.render_screen(g)
         self.assertIn('\x1b[', colored)
         self.assertIn('深度', colored)
 
@@ -55,9 +66,7 @@ class RenderTest(unittest.TestCase):
         g._open_shop()
         frames.append(render.render_screen(g))
         for frame in frames:
-            for line in frame.splitlines():
-                if line.startswith('|') or line.startswith('+'):
-                    self.assertEqual(display_width(strip_ansi(line)), MAP_W + 2)
+            assert_panel_borders(self, frame)
 
     def test_title_screen(self):
         title = render.render_title()
@@ -143,9 +152,7 @@ class UiDetailTest(unittest.TestCase):
                 self.assertIn(part, joined)
         self.assertNotIn('…', joined)
         for frame in pages:
-            for line in frame.splitlines():
-                if line.startswith('|') or line.startswith('+'):
-                    self.assertEqual(display_width(line), MAP_W + 2, repr(line))
+            assert_panel_borders(self, frame)
 
     def test_skill_bar_shows_every_skill(self):
         from game.data.skills import SKILLS
@@ -173,9 +180,7 @@ class UiDetailTest(unittest.TestCase):
         self.assertEqual(len(g.overlay['stock']), 7)
         for item in g.overlay['stock']:
             self.assertIn(item['name'], frame)
-        for line in frame.splitlines():
-            if line.startswith('|') or line.startswith('+'):
-                self.assertEqual(display_width(line), MAP_W + 2, repr(line))
+        assert_panel_borders(self, frame)
 
     def test_merchant_symbol_stays_lit_once_seen(self):
         g = Game(seed=6)
@@ -296,9 +301,7 @@ class PanelTest(unittest.TestCase):
         terminal._COLOR = False
 
     def _assert_border(self, frame):
-        for line in frame.splitlines():
-            if line.startswith('|') or line.startswith('+'):
-                self.assertEqual(display_width(strip_ansi(line)), MAP_W + 2, repr(strip_ansi(line)))
+        assert_panel_borders(self, frame)
 
     def test_character_overlay(self):
         from game.systems import equipment as equip_sys
@@ -363,6 +366,72 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(g.overlay['page'], 0)
         g.step('q')
         self.assertIsNone(g.overlay)
+
+
+class SidebarLayoutTest(unittest.TestCase):
+    """右侧栏布局: 状态 + 多行日志, 窄终端退回上下布局。"""
+
+    def setUp(self):
+        terminal._COLOR = False
+        self._patch = mock.patch.object(render, 'terminal_width', lambda: 120)
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+        self.addCleanup(setattr, terminal, '_COLOR', False)
+
+    def test_sidebar_shows_status_and_long_log(self):
+        g = Game(seed=1)
+        g.messages.clear()
+        for i in range(8):
+            g.add_msg(f'第{i}条日志', 'white')
+        frame = render.render_screen(g)
+        lines = frame.splitlines()
+        self.assertIn('状态', lines[0])
+        self.assertIn('日志', frame)
+        self.assertIn('深度 1/', frame)
+        self.assertIn('HP', frame)
+        self.assertIn('攻 ', frame)
+        # 侧栏让旧日志也能看到 (上下布局只有 3 行)
+        for i in range(1, 8):
+            self.assertIn(f'第{i}条日志', frame)
+        for line in lines[:MAP_H + 2]:
+            self.assertEqual(display_width(line), SIDE_WIDTH, repr(line))
+        self.assertLessEqual(display_width(lines[MAP_H + 2]), SIDE_WIDTH)
+        self.assertEqual(len(lines), MAP_H + 2 + 2)
+
+    def test_sidebar_with_overlay_keeps_same_height(self):
+        g = Game(seed=2)
+        g.step('c')
+        lines = render.render_screen(g).splitlines()
+        self.assertEqual(len(lines), MAP_H + 2 + 2)
+        for line in lines[:MAP_H + 2]:
+            self.assertEqual(display_width(strip_ansi(line)), SIDE_WIDTH, repr(line))
+        self.assertIn('日志', '\n'.join(lines))
+
+    def test_sidebar_log_wraps_long_messages(self):
+        g = Game(seed=3)
+        g.messages.clear()
+        g.add_msg('你击败了深渊恶魔, 获得了 120 经验与 35 金币, 还捡到一件装备', 'white')
+        frame = render.render_screen(g)
+        self.assertIn('深渊恶魔', frame)
+        self.assertIn('金币', frame)
+        for line in frame.splitlines():
+            self.assertLessEqual(display_width(strip_ansi(line)), SIDE_WIDTH)
+
+    def test_narrow_terminal_falls_back_to_top_layout(self):
+        g = Game(seed=4)
+        g.messages.clear()
+        for i in range(6):
+            g.add_msg(f'消息{i}', 'white')
+        with mock.patch.object(render, 'terminal_width', lambda: 80):
+            frame = render.render_screen(g)
+        self.assertNotIn('日志', frame)
+        self.assertIn('深度 1/', frame.splitlines()[0])
+        self.assertEqual(len(frame.splitlines()), MAP_LINE_COUNT)
+        # 上下布局只显示最新的 TOP_LOG_LINES 条
+        self.assertIn('消息5', frame)
+        self.assertNotIn('消息0', frame)
+        for line in frame.splitlines():
+            self.assertLessEqual(display_width(strip_ansi(line)), 78, strip_ansi(line))
 
 
 if __name__ == '__main__':

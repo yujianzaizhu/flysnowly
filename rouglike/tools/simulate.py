@@ -22,6 +22,7 @@ from game.data.skills import SKILLS  # noqa: E402
 from game.systems import equipment as equip_sys, progression, shop as shop_sys  # noqa: E402
 
 DIR_FROM_TO = {(0, -1): 'w', (0, 1): 's', (-1, 0): 'a', (1, 0): 'd'}
+QUIT = '\x11'   # Ctrl+Q: 退出游戏 (q 现在只用于关闭面板)
 
 
 def bfs_step(game, targets):
@@ -121,12 +122,12 @@ def bot_action(game, shop_done):
         if step:
             return DIR_FROM_TO[step]
     if game.depth >= MAX_DEPTH:
-        return 'q'
+        return QUIT
     if (p.x, p.y) in stairs:
         return '>'
     step = bfs_step(game, stairs)
     if step is None:
-        return 'q'
+        return QUIT
     return DIR_FROM_TO[step]
 
 

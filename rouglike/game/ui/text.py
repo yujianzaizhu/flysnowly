@@ -5,6 +5,7 @@ import re
 import unicodedata
 
 _ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
+_NO_LINE_START = set('，。、；：！？）》」』】,.;:!?)]}')   # 折行时不让这些标点出现在行首
 
 
 def _char_width(ch):
@@ -20,15 +21,20 @@ def strip_ansi(text):
 
 
 def wrap_text(text, width):
-    """按显示宽度折行。"""
+    """按显示宽度折行 (避免标点落在行首)。"""
     lines = []
     cur = ''
     cur_w = 0
     for ch in text:
         w = _char_width(ch)
         if cur_w + w > width and cur:
+            carry = ''
+            if ch in _NO_LINE_START and len(cur) > 1:
+                carry, cur = cur[-1], cur[:-1]
             lines.append(cur)
-            cur, cur_w = '', 0
+            cur = carry + ch
+            cur_w = display_width(cur)
+            continue
         cur += ch
         cur_w += w
     if cur:

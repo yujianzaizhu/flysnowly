@@ -70,15 +70,30 @@ def clear_terminal():
 
 
 def draw(screen):
-    """绘制一帧画面。"""
+    """绘制一帧画面。
+
+    VT 模式下回到左上角后逐行擦除到行尾 (\x1b[K), 避免上一帧较长行的残留字符
+    (旧日志/旧数值) 留在新画面里; 全部写完后 \x1b[J 清掉下方多余的行。
+    注意最后一帧行尾不能再额外换行, 否则当画面刚好占满窗口时每帧都会把整个屏幕滚动一行。
+    """
     if _VT:
-        sys.stdout.write('\x1b[?25l\x1b[H' + screen + '\x1b[J')
+        body = '\r\n'.join(line + '\x1b[K' for line in screen.split('\n'))
+        sys.stdout.write('\x1b[?25l\x1b[H' + body + '\x1b[J')
     elif _TTY:
         os.system('cls' if os.name == 'nt' else 'clear')
         sys.stdout.write(screen + '\n')
     else:
         sys.stdout.write(screen + '\n')
     sys.stdout.flush()
+
+
+def terminal_width(default=120):
+    """当前终端列数 (无法获取时返回 default)。"""
+    try:
+        import shutil
+        return shutil.get_terminal_size((default, 30)).columns
+    except Exception:
+        return default
 
 
 def restore_terminal():

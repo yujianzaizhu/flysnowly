@@ -7,6 +7,7 @@
     core/       基础对象与规则: 几何、视野、实体、地牢生成
     systems/    规则计算: 战斗、技能选目标、成长转职、商店
     game        状态机与回合编排 (Game)
+    persistence 存档系统 (JSON 序列化 / 读取继续游戏)
     ui/         终端渲染 (terminal / text / render)
     app         命令行应用循环 (python roguelike.py 的入口)
 """

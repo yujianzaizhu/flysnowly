@@ -8,7 +8,9 @@ MAX_SKILLS = 6
 WALL, FLOOR, STAIRS = '#', '.', '>'
 HAZARD = '~'                # 危险地面 (酸液): 踩到会受伤
 HAZARD_DMG_PCT = 6          # 踩到酸液损失最大生命的百分比
-LOG_LINES = 3
+LOG_LINES = 10              # 日志历史保留条数 (右侧栏可显示更多日志)
+TOP_LOG_LINES = 3           # 窄终端 (上下布局) 时地图下方显示的日志行数
+SIDEBAR_W = 34              # 右侧栏 (状态 + 日志) 宽度; 终端足够宽时启用左右布局
 
 PROMOTION_LEVELS = (5, 10, 15)
 SKILL_REROLL_BASE = 15

@@ -29,6 +29,7 @@ from .data.skills import SKILLS
 from .systems import combat, equipment as equip_sys, progression, skills as skill_sys, shop as shop_sys
 
 OVERLAY_CLASS = 'class'
+QUIT_KEY = '\x11'          # Ctrl+Q (终端中 q 用于关闭面板, 退出游戏需要 Ctrl+Q)
 OVERLAY_SKILL = 'skill'
 OVERLAY_SHOP = 'shop'
 OVERLAY_FORGE = 'forge'
@@ -264,12 +265,16 @@ class Game:
         """处理一次按键输入, 返回当前游戏状态。"""
         if self.status != 'running' or not key:
             return self.status
+        # 退出游戏需要 Ctrl+Q (避免误触 q 直接退出); Ctrl+C 也视为退出
+        if key in (QUIT_KEY, '\x03'):
+            self.status = 'quit'
+            return self.status
         if self.overlay is not None:
             self._handle_overlay(key)
             return self.status
         k = key if len(key) > 1 else key.lower()
-        if k in ('q', '\x03'):
-            self.status = 'quit'
+        if k == 'q':
+            self.add_msg('按 Ctrl+Q 退出游戏 (q 只用于关闭面板/返回)。', 'gray')
             return self.status
         p = self.player
         if k == 'c':

@@ -128,8 +128,17 @@ class LifecycleTest(unittest.TestCase):
         self.assertIn('你倒在了地牢', g.build_screen(end='dead'))
 
     def test_quit_key(self):
+        from game.game import QUIT_KEY
         g = Game(seed=10)
-        self.assertEqual(g.step('q'), 'quit')
+        # 单独的 q 不再退出 (避免误触), 只提示; 退出需要 Ctrl+Q
+        self.assertEqual(g.step('q'), 'running')
+        self.assertIn('Ctrl+Q', g.messages[-1][0])
+        self.assertEqual(g.step(QUIT_KEY), 'quit')
+        # 在覆盖面板中 Ctrl+Q 同样可以退出
+        g2 = Game(seed=10)
+        g2.step('c')
+        self.assertEqual(g2.overlay['type'], 'character')
+        self.assertEqual(g2.step(QUIT_KEY), 'quit')
 
 
 if __name__ == '__main__':

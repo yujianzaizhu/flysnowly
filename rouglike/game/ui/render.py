@@ -8,15 +8,15 @@
 import unicodedata
 
 from ..config import (AUTHOR_SIGNATURE, BAG_CAPACITY, BESTIARY_PAGE_SIZE, HAZARD, LEADERBOARD_SIZE,
-                      LOG_LINES, MAP_H, MAP_W, MAX_DEPTH, MAX_SKILLS, POTION_STACK, SKILL_CAT_LABELS,
-                      STAIRS, WALL)
+                      LOG_LINES, MAP_H, MAP_W, MAX_DEPTH, MAX_SKILLS, POTION_STACK, SIDEBAR_W,
+                      SKILL_CAT_LABELS, STAIRS, TOP_LOG_LINES, WALL)
 from ..data.classes import CLASSES
 from ..data.equipment import SETS, SLOT_LABELS, SLOTS
 from ..data.monsters import display_color
 from ..data.skills import SKILLS
 from ..systems import (equipment as equip_sys, leaderboard as board_sys, progression,
                        skills as skill_sys, shop as shop_sys)
-from .terminal import c
+from .terminal import c, terminal_width
 from .text import clip_text, display_width, strip_ansi, wrap_text
 
 ITEM_STYLE = {
@@ -564,7 +564,7 @@ def _skill_lines(game):
         items.append((f'  中毒({p.dot_turns}回合,{p.dot_dmg}伤害)', 'red', False))
     if not items:
         return [c('技能: 升到 5 级后转职并学习技能', 'gray')]
-    return _wrap_colored_items(items, MAP_W + 16)
+    return _wrap_colored_items(items, MAP_W + 12)
 
 
 def _monster_hp_lines(game):
@@ -580,7 +580,7 @@ def _monster_hp_lines(game):
     for m in vis:
         color = display_color(m.grade, m.kind, m.color)
         items.append((f'{m.name} [{_bar(m.hp, m.max_hp, 8)}] {m.hp}/{m.max_hp}  ', color, False))
-    return _wrap_colored_items(items, MAP_W + 16)
+    return _wrap_colored_items(items, MAP_W + 12)
 
 
 def _win_lines(game, prompt=None, entry=None, leaderboard=None):
@@ -613,8 +613,87 @@ def _win_lines(game, prompt=None, entry=None, leaderboard=None):
                    f'Lv.{e.get("lvl", 0)} {e.get("cls", "")}  击杀 {e.get("kills", 0)}  {e.get("date", "")}')
             out.append(c(row, 'bright_green' if e is entry else 'bright_white'))
     out.append(c(f'  游戏署名: {AUTHOR_SIGNATURE}', 'gray'))
-    out.append(' ' + c('按 r 重新开始, 按 q 退出', 'bright_green'))
+    out.append(' ' + c('按 r 重新开始, 按 Ctrl+Q 退出', 'bright_green'))
     return out
+
+
+# ---------------- 右侧栏 (状态 + 日志): 终端足够宽时启用 ----------------
+
+SIDEBAR_MIN_WIDTH = MAP_W + 2 + 1 + SIDEBAR_W
+
+
+def _use_sidebar():
+    """终端宽度足够时使用「地图在左 + 状态/日志在右」的布局。"""
+    return terminal_width() >= SIDEBAR_MIN_WIDTH
+
+
+def _sidebar_border(width, title=None):
+    if title:
+        label = f'-- {title} '
+        fill = max(0, width - 2 - display_width(label))
+        return c('+' + label + '-' * fill + '+', 'gray')
+    return c('+' + '-' * (width - 2) + '+', 'gray')
+
+
+def _sidebar_row(text, width):
+    inner = width - 4
+    pad = max(0, inner - display_width(strip_ansi(text)))
+    return c('|', 'gray') + ' ' + text + ' ' * pad + ' ' + c('|', 'gray')
+
+
+def _sidebar_bar(label, cur, mx, color, width=6):
+    return (c(label + ' ', 'bright_white')
+            + c(f'[{_bar(cur, mx, width)}] {cur}/{mx}', color, bold=True))
+
+
+def _sidebar_status_lines(game, inner):
+    p = game.player
+    cls_name, cls_color = (CLASSES[p.cls]['name'], CLASSES[p.cls]['color']) if p.cls else ('流浪者', 'gray')
+    lines = [
+        c(f'深度 {game.depth}/{MAX_DEPTH}', 'cyan', bold=True) + c(f'  Lv.{p.lvl}  ', 'bright_yellow', bold=True)
+        + c(cls_name, cls_color, bold=True),
+        _sidebar_bar('HP', p.hp, p.max_hp, _hp_color(p)),
+        _sidebar_bar('MP', p.mp, p.max_mp, _mp_color(p)),
+    ]
+    items = [f'攻 {p.atk}', f'防 {p.df}', f'暴击 {p.mod("crit")}%', f'暴伤 +{p.mod("crit_mult")}%',
+             f'闪避 {p.mod("dodge")}%', f'减伤 {p.mod("dmg_reduce")}%', f'法伤 {p.mod("spell_pct")}%',
+             f'法暴 {p.mod("spell_crit")}%', f'经验 {p.exp}/{p.exp_next}', f'金币 {p.gold}',
+             f'药水 {p.potions}/{POTION_STACK}', f'蓝药 {p.mana_potions}/{POTION_STACK}',
+             f'背包 {p.bag_slots_used()}/{BAG_CAPACITY}']
+    for line in _wrap_items('', items, inner, sep='  '):
+        lines.append(c(line.strip(), 'bright_white'))
+    return lines
+
+
+def _sidebar_log_lines(game, rows, inner):
+    if rows <= 0:
+        return []
+    lines = []
+    for text, color in list(game.messages):     # 旧 → 新, 最新的显示在下方
+        for part in wrap_text(text, inner):
+            lines.append(c(part, color))
+    return lines[-rows:]
+
+
+def _sidebar_lines(game):
+    """构造右侧栏 (高度 = 地图边框高度): 上半部分状态, 下半部分日志。"""
+    width = SIDEBAR_W
+    inner = width - 4
+    height = MAP_H + 2
+    status = _sidebar_status_lines(game, inner)
+    max_status = max(1, height - 4)             # 至少给日志留 1 行
+    status = status[:max_status]
+    log_rows = max(1, height - 3 - len(status))
+    rows = [_sidebar_border(width, '状态')]
+    for line in status:
+        rows.append(_sidebar_row(line, width))
+    rows.append(_sidebar_border(width, '日志'))
+    logs = _sidebar_log_lines(game, log_rows, inner)
+    pad = log_rows - len(logs)
+    for i in range(log_rows):
+        rows.append(_sidebar_row('' if i < pad else logs[i - pad], width))
+    rows.append(_sidebar_border(width))
+    return rows
 
 
 def render_screen(game, end=None, prompt=None, entry=None, leaderboard=None):
@@ -622,29 +701,38 @@ def render_screen(game, end=None, prompt=None, entry=None, leaderboard=None):
 
     end 为 'won' / 'dead' 时附加结算信息; 通关时可用 prompt 显示署名输入,
     或用 entry + leaderboard 显示署名与积分排行榜 (失败不显示排行榜与署名)。
+
+    终端宽度 >= SIDEBAR_MIN_WIDTH 时: 左侧地图/面板 + 右侧「状态 + 日志」侧栏;
+    终端较窄时退回上下布局 (顶部状态栏 + 地图 + 地图下方少量日志)。
     """
     p = game.player
+    cls_name = CLASSES[p.cls]['name'] if p.cls else '流浪者'
     out = []
-    line1, line2, cls_name = _status_lines(game)
-    out.append(line1)
-    out.append(line2)
-
-    if game.overlay is not None:
-        out.extend(_build_overlay_lines(game))
+    main_rows = list(_build_overlay_lines(game) if game.overlay is not None
+                     else _build_map_lines(game))
+    if _use_sidebar():
+        side = _sidebar_lines(game)
+        for i in range(max(len(main_rows), len(side))):
+            left = main_rows[i] if i < len(main_rows) else ' ' * (MAP_W + 2)
+            right = side[i] if i < len(side) else ' ' * SIDEBAR_W
+            out.append(left + ' ' + right)
     else:
-        out.extend(_build_map_lines(game))
-
-    msgs = list(game.messages)
-    for i in range(LOG_LINES):
-        if i < len(msgs):
-            text, color = msgs[i]
-            out.append(' ' + c(clip_text(text, MAP_W + 14), color))
-        else:
-            out.append('')
+        line1, line2, _ = _status_lines(game)
+        out.append(line1)
+        out.append(line2)
+        out.extend(main_rows)
+        msgs = list(game.messages)[-TOP_LOG_LINES:]
+        for i in range(TOP_LOG_LINES):
+            if i < len(msgs):
+                text, color = msgs[i]
+                out.append(' ' + c(clip_text(text, MAP_W + 12), color))
+            else:
+                out.append('')
 
     out.extend(_monster_hp_lines(game))
     out.extend(_skill_lines(game))
-    out.append(' ' + c('WASD 移动 1-5 技能 p/m 药水 > 下楼 & 商人 c 属性 b 图鉴 i 背包 q 退出', 'gray'))
+    out.append(' ' + c('WASD 移动 1-5 技能 p/m 药水 > 下楼 & 商人 c 属性 b 图鉴 i 背包 Ctrl+Q 退出',
+                       'gray'))
 
     if end == 'won':
         out.extend(_win_lines(game, prompt=prompt, entry=entry, leaderboard=leaderboard))
@@ -654,8 +742,28 @@ def render_screen(game, end=None, prompt=None, entry=None, leaderboard=None):
         out.append(c(f'    你倒在了地牢第 {game.depth} 层……', 'bright_red', bold=True))
         out.append(c('  ' + '=' * 46, 'bright_red'))
         out.append(c(f'  最终成绩: 等级 {p.lvl} {cls_name}  击杀 {p.kills}  金币 {p.gold}  深度 {game.depth}/{MAX_DEPTH}', 'bright_white'))
-        out.append(' ' + c('按 r 重新开始, 按 q 退出', 'bright_green'))
+        out.append(' ' + c('按 r 重新开始, 按 Ctrl+Q 退出', 'bright_green'))
     return '\n'.join(out)
+
+
+def render_continue(game):
+    """有存档时的继续游戏询问画面。"""
+    p = game.player
+    cls_name = CLASSES[p.cls]['name'] if p.cls else '流浪者'
+    lines = [
+        '',
+        '  ' + c('发现存档', 'bright_yellow', bold=True),
+        '  ' + c('=' * 40, 'gray'),
+        '',
+        c(f'  进度: 地牢第 {game.depth}/{MAX_DEPTH} 层   Lv.{p.lvl} {cls_name}   击杀 {p.kills}   '
+          f'金币 {p.gold}', 'bright_white'),
+        c(f'  生命 {p.hp}/{p.max_hp}   法力 {p.mp}/{p.max_mp}', 'bright_white'),
+        '',
+        '  ' + c('按 Enter 继续游戏', 'bright_green', bold=True),
+        '  ' + c('按 n 放弃存档并开始新游戏', 'bright_white'),
+        '  ' + c('按 Ctrl+Q 退出', 'gray'),
+    ]
+    return '\n'.join(lines)
 
 
 def render_title():
@@ -669,7 +777,7 @@ def render_title():
         '  移动: WASD / 方向键 / hjkl   (朝怪物移动 = 攻击)',
         '  技能: 1-5                   药水: p 治疗药水 / m 法力药水',
         '  商店: 撞向地牢商人 (&)       下楼: > 或 Enter',
-        '  属性: c   怪物图鉴: b   背包: i   退出: q',
+        '  属性: c   怪物图鉴: b   背包: i   退出: Ctrl+Q',
         '',
         '  装备: 6 个部位各 1 件; 等阶决定词缀条数, 品质决定数值; 史诗+可铸造升级',
         '        换装前会与当前装备对比; 不换的装备进背包, 多余的丢弃或在商店出售(半价)',
@@ -678,11 +786,12 @@ def render_title():
         '  职业: 5 级转职自动获得本命被动(战士/游侠/法师), 每 5 级自动升 1 级',
         '  背包: 10 格 (每种药水占 1 格, 每格最多 10 个, 每件装备占 1 格)',
         '  怪物: 高层怪物射程/视野更强, 会削弱/永久吸取属性/多条命/亡语/酸液地形',
+        '  存档: 每次进入新的一层 / 退出时自动存档, 下次启动可选择继续',
         '',
         '  图例: @ 你  & 商人  > 楼梯(探索后常亮)  ~ 酸液   r/b/g/x/s/o/G/w/T/d 怪物',
         '        怪物颜色代表难度: 本色=普通 亮青=精英 亮黄=头领 亮红=领主/Boss 亮紫=隐藏Boss',
         '        ! 药水  ? 法力药水  $ 金币  / 装备  C/L/W/P/D Boss',
         '',
-        '  ' + c('按任意键开始 (q 退出)', 'bright_green'),
+        '  ' + c('按任意键开始 (Ctrl+Q 退出)', 'bright_green'),
     ]
     return '\n'.join(lines)
