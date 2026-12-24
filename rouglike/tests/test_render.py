@@ -5,12 +5,12 @@ import random
 import unittest
 
 from game import Game
-from game.config import FLOOR, MAP_W, exp_for_level
+from game.config import FLOOR, MAP_H, MAP_W, exp_for_level
 from game.core.entities import Item
 from game.ui import render, terminal
 from game.ui.text import display_width, strip_ansi
 
-MAP_LINE_COUNT = 2 + 17 + 3 + 2  # 状态栏 + 地图边框(17) + 日志 + 技能/提示
+MAP_LINE_COUNT = 2 + (MAP_H + 2) + 3 + 2  # 状态栏 + 地图边框 + 日志 + 技能/提示
 
 
 def _open_arena(game, cx=10, cy=10, half=2):
@@ -64,20 +64,154 @@ class RenderTest(unittest.TestCase):
         self.assertIn('肉鸽地牢', title)
 
 
+class UiDetailTest(unittest.TestCase):
+    """血蓝条 / 怪物难度配色 / 面板完整显示 (分页与折行)。"""
+
+    def tearDown(self):
+        terminal._COLOR = False
+
+    def test_hp_mp_bars(self):
+        g = Game(seed=1)
+        p = g.player
+        p.hp = p.max_hp // 2
+        p.mp = 0
+        terminal._COLOR = False
+        frame = render.render_screen(g)
+        self.assertIn('HP [', frame)
+        self.assertIn('MP [', frame)
+        self.assertIn('█', frame)
+        self.assertIn('░', frame)
+        self.assertEqual(render._bar(p.max_hp, p.max_hp, 10).count('█'), 10)
+        self.assertEqual(render._bar(p.max_hp // 2, p.max_hp, 10).count('█'), 5)
+        self.assertEqual(render._bar(0, p.max_hp, 10).count('░'), 10)
+        # 属性面板同样显示血蓝条
+        g.step('c')
+        panel = render.render_screen(g)
+        self.assertIn('HP [', panel)
+        self.assertIn('MP [', panel)
+
+    def test_monster_color_by_grade(self):
+        from game.data.monsters import GRADE_COLORS, HIDDEN_BOSS_COLOR, display_color
+        base = 'green'
+        self.assertEqual(display_color('normal', None, base), base)
+        self.assertEqual(display_color('elite', None, base), GRADE_COLORS['elite'])
+        self.assertEqual(display_color('head', None, base), GRADE_COLORS['head'])
+        self.assertEqual(display_color('lord', None, base), GRADE_COLORS['lord'])
+        self.assertEqual(display_color('lord', 'hidden_boss', base), HIDDEN_BOSS_COLOR)
+        self.assertEqual(display_color('lord', 'final_boss', base), 'bright_red')
+        self.assertEqual(len({GRADE_COLORS['elite'], GRADE_COLORS['head'], GRADE_COLORS['lord']}), 3)
+
+    def test_map_uses_grade_color(self):
+        import random
+
+        from game.core.dungeon import make_monster
+        from game.data.monsters import GRADE_COLORS, MONSTER_TEMPLATES, display_color
+        from game.ui.terminal import COLORS
+        g = Game(seed=7)
+        _open_arena(g, cx=10, cy=10)
+        rng = random.Random(1)
+        monster = make_monster(rng, MONSTER_TEMPLATES[2], 3, 11, 10, 'head')
+        g.monsters = [monster]
+        g.update_fov()
+        terminal._COLOR = True
+        frame = render.render_screen(g)
+        code = COLORS[display_color(monster.grade, monster.kind, monster.color)]
+        self.assertIn('\x1b[1;%sm%s' % (code, monster.sym), frame)
+        self.assertEqual(display_color(monster.grade, monster.kind, monster.color), GRADE_COLORS['head'])
+
+    def test_character_panel_pages_all_equipment(self):
+        from game.data.equipment import SLOTS
+        from game.systems import equipment as equip_sys
+        g = Game(seed=3)
+        p = g.player
+        rng = random.Random(5)
+        for slot, _label in SLOTS:
+            equip_sys.equip_item(p, equip_sys.generate_equipment(rng, 10, tier='god', slot=slot))
+        g.step('c')
+        pages = []
+        for _ in range(5):
+            pages.append(strip_ansi(render.render_screen(g)))
+            if g.overlay['page'] + 1 >= g.overlay['pages']:
+                break
+            g.step('d')
+        joined = '\n'.join(pages)
+        for slot, label in SLOTS:
+            self.assertIn(label, joined)
+            item = p.equipment[slot]
+            self.assertIn(equip_sys.full_name(item), joined)
+            for part in equip_sys.mods_text(item).split(', '):
+                self.assertIn(part, joined)
+        self.assertNotIn('…', joined)
+        for frame in pages:
+            for line in frame.splitlines():
+                if line.startswith('|') or line.startswith('+'):
+                    self.assertEqual(display_width(line), MAP_W + 2, repr(line))
+
+    def test_skill_bar_shows_every_skill(self):
+        from game.data.skills import SKILLS
+        from game.systems import progression
+        g = Game(seed=4)
+        p = g.player
+        sids = ('heavy_strike', 'whirlwind', 'battle_cry', 'toughness', 'iron_wall', 'race_rat')
+        for sid in sids:
+            self.assertEqual(progression.learn_skill(p, sid)[0], 'learned')
+        terminal._COLOR = False
+        frame = render.render_screen(g)
+        for sid in sids:
+            self.assertIn(SKILLS[sid]['name'], frame)
+        for line in render._skill_lines(g):
+            self.assertLessEqual(display_width(strip_ansi(line)), MAP_W + 16)
+
+    def test_shop_panel_shows_all_items(self):
+        g = Game(seed=11)
+        p = g.player
+        p.lvl = 12
+        p.gold = 5000
+        g.depth = 10
+        g._open_shop()
+        frame = strip_ansi(render.render_screen(g))
+        self.assertEqual(len(g.overlay['stock']), 7)
+        for item in g.overlay['stock']:
+            self.assertIn(item['name'], frame)
+        for line in frame.splitlines():
+            if line.startswith('|') or line.startswith('+'):
+                self.assertEqual(display_width(line), MAP_W + 2, repr(line))
+
+
 class PickupTest(unittest.TestCase):
     def test_pickup_all_item_kinds(self):
         g = Game(seed=7)
         _open_arena(g)
         p = g.player
-        g.items = [Item(11, 10, 'gold', 9), Item(11, 10, 'sword', 2),
-                   Item(11, 10, 'armor', 1), Item(11, 10, 'potion', 0), Item(11, 10, 'mana', 0)]
-        atk0, df0, gold0, pot0, mana0 = p.atk, p.df, p.gold, p.potions, p.mana_potions
+        weapon = {
+            'kind': 'equipment', 'name': '铁剑', 'slot': 'weapon', 'tier': 'silver', 'quality': 'common',
+            'level': 0, 'max_level': 0, 'base_mods': {'atk': 4}, 'mods': {'atk': 4},
+        }
+        g.items = [Item(11, 10, 'gold', 9), Item(11, 10, 'equip', 0, payload=weapon),
+                   Item(11, 10, 'potion', 0), Item(11, 10, 'mana', 0)]
+        atk0, gold0, pot0, mana0 = p.atk, p.gold, p.potions, p.mana_potions
         g.step('d')
         self.assertEqual(p.gold, gold0 + 9)
-        self.assertEqual(p.atk, atk0 + 2)
-        self.assertEqual(p.df, df0 + 1)
+        self.assertEqual(p.atk, atk0 + 4)
+        self.assertEqual(p.equipment['weapon']['name'], '铁剑')
         self.assertEqual(p.potions, pot0 + 1)
         self.assertEqual(p.mana_potions, mana0 + 1)
+
+    def test_pickup_duplicate_equipment_converts_to_gold(self):
+        g = Game(seed=7)
+        _open_arena(g)
+        p = g.player
+        weapon = {
+            'kind': 'equipment', 'name': '铁剑', 'slot': 'weapon', 'tier': 'silver', 'quality': 'common',
+            'level': 0, 'max_level': 0, 'base_mods': {'atk': 4}, 'mods': {'atk': 4},
+        }
+        from game.systems import equipment as equip_sys
+        equip_sys.equip_item(p, dict(weapon))
+        g.items = [Item(11, 10, 'equip', 0, payload=weapon)]
+        gold0 = p.gold
+        g.step('d')
+        self.assertGreater(p.gold, gold0)
+        self.assertEqual(p.equipment['weapon']['name'], '铁剑')
 
     def test_heal_and_mana_potions(self):
         g = Game(seed=7)
@@ -101,6 +235,68 @@ class PickupTest(unittest.TestCase):
         pot0 = p.potions
         g.step('p')
         self.assertEqual(p.potions, pot0)
+
+
+class PanelTest(unittest.TestCase):
+    def tearDown(self):
+        terminal._COLOR = False
+
+    def _assert_border(self, frame):
+        for line in frame.splitlines():
+            if line.startswith('|') or line.startswith('+'):
+                self.assertEqual(display_width(strip_ansi(line)), MAP_W + 2, repr(strip_ansi(line)))
+
+    def test_character_overlay(self):
+        from game.systems import equipment as equip_sys
+        g = Game(seed=1)
+        p = g.player
+        item = {'kind': 'equipment', 'name': '铁剑', 'slot': 'weapon', 'tier': 'silver', 'quality': 'fine',
+                'level': 0, 'max_level': 0, 'base_mods': {'atk': 4}, 'mods': {'atk': 5}}
+        equip_sys.equip_item(p, item)
+        g._learn_skill('toughness')
+        g.step('c')
+        self.assertEqual(g.overlay['type'], 'character')
+        frame = render.render_screen(g)
+        self.assertIn('人物属性', frame)
+        self.assertIn('铁剑', frame)
+        self.assertIn('武器', frame)
+        self.assertIn('坚韧', frame)
+        self._assert_border(frame)
+        g.step('c')
+        self.assertIsNone(g.overlay)
+        self.assertEqual(g.status, 'running')
+
+    def test_bestiary_overlay_and_paging(self):
+        g = Game(seed=2)
+        g.step('b')
+        self.assertEqual(g.overlay['type'], 'bestiary')
+        frame = render.render_screen(g)
+        self.assertIn('怪物图鉴', frame)
+        self._assert_border(frame)
+        g.step('q')
+        self.assertIsNone(g.overlay)
+
+        # 记录 > BESTIARY_PAGE_SIZE 个种族, 验证翻页
+        from game.config import BESTIARY_PAGE_SIZE
+        from game.core.dungeon import make_monster
+        from game.data.monsters import MONSTER_TEMPLATES
+        import random
+        rng = random.Random(1)
+        for tpl in MONSTER_TEMPLATES[:BESTIARY_PAGE_SIZE + 1]:
+            g._record_bestiary(make_monster(rng, tpl, 1, 0, 0))
+        g.step('b')
+        frame1 = render.render_screen(g)
+        first_name = MONSTER_TEMPLATES[0][0]
+        self.assertIn(first_name, frame1)
+        g.step('d')
+        self.assertEqual(g.overlay['page'], 1)
+        frame2 = render.render_screen(g)
+        self._assert_border(frame2)
+        self.assertIn(MONSTER_TEMPLATES[BESTIARY_PAGE_SIZE][0], frame2)
+        g.step('a')
+        self.assertEqual(g.overlay['page'], 0)
+        g.step('q')
+        self.assertIsNone(g.overlay)
 
 
 if __name__ == '__main__':

@@ -188,3 +188,71 @@ def describe_mods(mods):
         label = MOD_LABELS.get(k, k)
         parts.append(f'{label} +{v}%' if k in PCT_MODS else f'{label} +{v}')
     return ', '.join(parts)
+
+
+# ---------------- 技能分类 ----------------
+# class   专属技能: 转职获得, 限定职业, 最高 5 级
+# generic 通用技能: 无限制, 最高 3 级 (商店出售)
+# hidden  隐藏技能: 限定职业, 10 级后解锁, 最高 10 级 (商店极小概率出现)
+# race    种族技能: 怪物掉落, 最高 5 级
+
+for _sk in SKILLS.values():
+    _sk.setdefault('cat', 'class')
+
+GENERIC_SKILLS = {
+    'g_sharp': {'name': '武器精通', 'type': 'passive', 'cat': 'generic', 'mods': {'atk': 3},
+                'desc': '攻击 +3'},
+    'g_tough': {'name': '强身健体', 'type': 'passive', 'cat': 'generic', 'mods': {'hp_pct': 8, 'df': 1},
+                'desc': '最大生命 +8%, 防御 +1'},
+    'g_arcana': {'name': '魔力亲和', 'type': 'passive', 'cat': 'generic', 'mods': {'max_mp': 10},
+                 'desc': '最大法力 +10'},
+    'g_agile': {'name': '身法', 'type': 'passive', 'cat': 'generic', 'mods': {'dodge': 5, 'crit': 5},
+                'desc': '闪避率 +5%, 暴击率 +5%'},
+    'g_first_aid': {'name': '急救术', 'type': 'active', 'cat': 'generic', 'cost': 6, 'kind': 'heal', 'heal_pct': 20,
+                    'desc': '回复 20% 最大生命'},
+    'g_armor_break': {'name': '破甲击', 'type': 'active', 'cat': 'generic', 'cost': 8, 'kind': 'strike', 'mult': 1.3,
+                      'bonus': 3, 'desc': '对相邻敌人造成 130% 攻击 +3 伤害'},
+}
+
+HIDDEN_SKILLS = {
+    'h_blood_rage': {'name': '血之狂怒', 'type': 'passive', 'cat': 'hidden', 'cls': 'berserker',
+                     'mods': {'atk_pct': 10, 'lifesteal_hit': 3}, 'desc': '攻击 +10%, 攻击吸血 +3%'},
+    'h_judgment_aura': {'name': '审判光环', 'type': 'passive', 'cat': 'hidden', 'cls': 'paladin',
+                        'mods': {'dmg_reduce': 8, 'thorns': 25}, 'desc': '受到伤害 -8%, 荆棘反弹 +25%'},
+    'h_arcane_echo': {'name': '奥术回响', 'type': 'passive', 'cat': 'hidden', 'cls': 'archmage',
+                      'mods': {'spell_pct': 12, 'mp_regen': 1}, 'desc': '法术伤害 +12%, 每回合回蓝 +1'},
+    'h_elemental_fury': {'name': '元素沸腾', 'type': 'passive', 'cat': 'hidden', 'cls': 'elementalist',
+                         'mods': {'spell_pct': 10, 'atk': 3}, 'desc': '法术伤害 +10%, 攻击 +3'},
+    'h_deadeye_focus': {'name': '死眼专注', 'type': 'passive', 'cat': 'hidden', 'cls': 'marksman',
+                        'mods': {'crit': 8, 'crit_mult': 20}, 'desc': '暴击率 +8%, 暴击伤害 +20%'},
+    'h_shadow_form': {'name': '暗影形态', 'type': 'passive', 'cat': 'hidden', 'cls': 'assassin',
+                      'mods': {'dodge': 6, 'lifesteal_hit': 4}, 'desc': '闪避率 +6%, 攻击吸血 +4%'},
+}
+
+RACE_SKILLS = {
+    'race_rat': {'name': '鼠群本能', 'type': 'passive', 'cat': 'race', 'mods': {'dodge': 5},
+                 'desc': '闪避率 +5%'},
+    'race_bat': {'name': '黑暗视觉', 'type': 'passive', 'cat': 'race', 'mods': {'crit': 5},
+                 'desc': '暴击率 +5%'},
+    'race_goblin': {'name': '哥布林狡诈', 'type': 'passive', 'cat': 'race', 'mods': {'dodge': 4, 'crit': 4},
+                    'desc': '闪避率 +4%, 暴击率 +4%'},
+    'race_spider': {'name': '蜘蛛毒液', 'type': 'passive', 'cat': 'race', 'mods': {'lifesteal_hit': 4},
+                    'desc': '攻击吸血 +4%'},
+    'race_skeleton': {'name': '亡灵意志', 'type': 'passive', 'cat': 'race', 'mods': {'lifesteal_kill': 6},
+                      'desc': '击杀回复 6% 最大生命'},
+    'race_orc': {'name': '兽人战吼', 'type': 'passive', 'cat': 'race', 'mods': {'atk': 3},
+                 'desc': '攻击 +3'},
+    'race_gargoyle': {'name': '岩石皮肤', 'type': 'passive', 'cat': 'race', 'mods': {'df': 3},
+                      'desc': '防御 +3'},
+    'race_shadow': {'name': '暗影亲和', 'type': 'passive', 'cat': 'race', 'mods': {'spell_pct': 8},
+                    'desc': '法术伤害 +8%'},
+    'race_troll': {'name': '巨魔再生', 'type': 'passive', 'cat': 'race', 'mods': {'hp_regen': 1},
+                   'desc': '每回合回复 1 点生命'},
+    'race_demon': {'name': '恶魔之力', 'type': 'passive', 'cat': 'race', 'mods': {'atk_pct': 5},
+                   'desc': '攻击 +5%'},
+}
+
+SKILLS.update(GENERIC_SKILLS)
+SKILLS.update(HIDDEN_SKILLS)
+SKILLS.update(RACE_SKILLS)
+

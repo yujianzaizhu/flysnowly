@@ -26,13 +26,13 @@ def roll_hit(atk, target_df, rng, mult=1.0, bonus=0.0, spell_pct=0, execute=0,
     return dmg, is_crit
 
 
-def monster_damage(atk, df, rng, dmg_reduce=0, mana_shield=0, mp=0):
-    """怪物攻击的伤害结算。
+def monster_damage(atk, df, rng, dmg_reduce=0, mana_shield=0, mp=0, mult=1.0):
+    """怪物攻击的伤害结算 (mult 为技能倍率)。
 
     返回 (最终伤害, 消耗法力, 魔力护盾吸收量)。
     减伤上限 75%; 魔力护盾按 2 点法力抵消 1 点伤害。
     """
-    raw = atk + rng.randint(0, 2)
+    raw = int(atk * mult) + rng.randint(0, 2)
     dmg = max(1, raw - df)
     reduce_pct = min(75, dmg_reduce)
     if reduce_pct > 0:

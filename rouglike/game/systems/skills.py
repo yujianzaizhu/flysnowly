@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""技能目标选择规则。"""
+"""技能规则: 目标选择与等级效果缩放。"""
+
+from ..config import SKILL_LEVEL_GROWTH
+from ..data.skills import SKILLS
 
 
 def nearest_visible(player, monsters, visible, max_range):
@@ -47,3 +50,38 @@ def select_targets(skill, player, monsters, visible, rng):
         return (vis if len(vis) <= count else rng.sample(vis, count)), None
     # buff / heal
     return [], None
+
+
+# ---------------- 技能等级缩放 ----------------
+
+def level_factor(level):
+    """技能等级倍率: 1 级为 1.0, 每升 1 级效果 +15%。"""
+    return 1 + SKILL_LEVEL_GROWTH * max(0, level - 1)
+
+
+def scale_int(value, level):
+    if not value:
+        return 0
+    return max(1, int(round(value * level_factor(level))))
+
+
+def scale_mult(mult, level):
+    return mult * level_factor(level)
+
+
+def scale_dot(dot, level):
+    turns, dmg = dot
+    return (turns, scale_int(dmg, level))
+
+
+def scale_buffs(buffs, level):
+    return [(k, scale_int(v, level), turns) for k, v, turns in buffs]
+
+
+def passive_mods(sid, level):
+    """被动技能在该等级下提供的属性修正。"""
+    sk = SKILLS.get(sid)
+    if not sk or sk['type'] != 'passive':
+        return {}
+    return {k: scale_int(v, level) for k, v in sk['mods'].items()}
+

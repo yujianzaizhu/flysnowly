@@ -1,182 +1,121 @@
 # -*- coding: utf-8 -*-
-"""商店商品、购买与刷新测试。"""
+"""装备系统测试: 等阶/品质规则、部位替换、唯一性、铸造升级与价格。"""
 
+import random
 import unittest
 
-from game import Game
-from game.config import FLOOR, MAX_SKILLS, SHOP_REFRESH_BASE
+from game.core.entities import Player
+from game.data.equipment import FORGE_BASE_COST, QUALITY_INDEX, TIERS
+from game.systems import equipment as equip_sys
 
 
-class ShopTest(unittest.TestCase):
-    def test_stock_has_basic_items(self):
-        g = Game(seed=5)
-        g.player.gold = 1000
-        g._open_shop()
-        ov = g.overlay
-        self.assertEqual(ov['type'], 'shop')
-        self.assertGreaterEqual(len(ov['stock']), 3)
-        kinds = {it['kind'] for it in ov['stock']}
-        self.assertIn('potion', kinds)
-        self.assertIn('weapon', kinds)
+def _item(tier='epic', slot='weapon', quality='fine', name='测试装备', level=0, base=None):
+    item = {
+        'kind': 'equipment', 'name': name, 'slot': slot, 'tier': tier, 'quality': quality,
+        'level': level, 'max_level': TIERS[tier]['max_level'],
+        'base_mods': dict(base or {'atk': 10}), 'mods': {},
+    }
+    equip_sys.recalc(item)
+    return item
 
-    def test_buy_potion_and_cannot_rebuy(self):
-        g = Game(seed=5)
-        p = g.player
-        p.gold = 1000
-        g._open_shop()
-        ov = g.overlay
-        idx = next(i for i, it in enumerate(ov['stock'], 1) if it['kind'] == 'potion')
-        price = ov['stock'][idx - 1]['price']
-        pot0 = p.potions
-        g.step(str(idx))
-        self.assertEqual(p.potions, pot0 + 1)
-        self.assertEqual(p.gold, 1000 - price)
-        self.assertTrue(ov['stock'][idx - 1]['sold'])
-        g.step(str(idx))
-        self.assertEqual(p.potions, pot0 + 1)
 
-    def test_buy_weapon_applies_mods(self):
-        g = Game(seed=5)
-        p = g.player
-        p.gold = 1000
-        g._open_shop()
-        ov = g.overlay
-        idx = next(i for i, it in enumerate(ov['stock'], 1) if it['kind'] == 'weapon')
-        mods = dict(ov['stock'][idx - 1]['mods'])
-        atk0, df0 = p.atk, p.df
-        g.step(str(idx))
-        self.assertEqual(p.atk, atk0 + mods.get('atk', 0))
-        self.assertEqual(p.df, df0 + mods.get('df', 0))
+class EquipmentRulesTest(unittest.TestCase):
+    def test_tier_quality_ranges_and_affix_count(self):
+        rng = random.Random(0)
+        for tier, info in TIERS.items():
+            for _ in range(40):
+                item = equip_sys.generate_equipment(rng, 5, tier=tier)
+                qi = QUALITY_INDEX[item['quality']]
+                self.assertGreaterEqual(qi, info['qmin'], tier)
+                self.assertLessEqual(qi, info['qmax'], tier)
+                self.assertIn(item['slot'], ('weapon', 'helmet', 'armor', 'pants', 'shoes', 'accessory'))
+                # 主属性 1 条 + 附加词缀 affixes 条
+                self.assertEqual(len(item['mods']), 1 + info['affixes'], tier)
+                self.assertEqual(item['max_level'], info['max_level'])
 
-    def test_refresh_costs_gold_and_regenerates(self):
-        g = Game(seed=5)
-        p = g.player
-        p.gold = 1000
-        g._open_shop()
-        ov = g.overlay
-        cost = SHOP_REFRESH_BASE + g.depth * 2
-        g.step('r')
-        self.assertEqual(p.gold, 1000 - cost)
-        self.assertEqual(ov['refreshes'], 1)
-        self.assertGreaterEqual(len(ov['stock']), 3)
+    def test_quality_multiplier_increases_values(self):
+        rng = random.Random(1)
+        sums = {}
+        for _ in range(300):
+            item = equip_sys.generate_equipment(rng, 5, tier='legendary')
+            sums.setdefault(item['quality'], []).append(sum(item['mods'].values()))
+        avg_fine = sum(sums['fine']) / len(sums['fine'])
+        avg_perfect = sum(sums['perfect']) / len(sums['perfect'])
+        self.assertGreater(avg_perfect, avg_fine)
 
-    def test_insufficient_gold(self):
-        g = Game(seed=5)
-        p = g.player
-        p.gold = 0
-        g._open_shop()
-        ov = g.overlay
-        g.step('1')
-        self.assertIn('金币不足', ov['note'])
-        self.assertFalse(ov['stock'][0].get('sold'))
+    def test_recalc_upgrade_level(self):
+        item = _item(tier='legendary', base={'atk': 10})
+        self.assertEqual(item['mods']['atk'], 10)
+        item['level'] = 1
+        equip_sys.recalc(item)
+        self.assertEqual(item['mods']['atk'], 12)
+        item['level'] = 2
+        equip_sys.recalc(item)
+        self.assertEqual(item['mods']['atk'], 15)
 
-    def test_buy_elixir_skill_and_mana_potion(self):
-        g = Game(seed=5)
-        p = g.player
-        p.gold = 5000
-        g._open_shop()
-        ov = g.overlay
-        ov['stock'] = [
-            {'kind': 'elixir', 'name': '力量药剂', 'desc': '', 'price': 10, 'stat': 'base_atk', 'value': 2},
-            {'kind': 'skill', 'sid': 'fireball', 'name': '技能·火球术', 'desc': '', 'price': 10},
-            {'kind': 'mana', 'name': '法力药水', 'desc': '', 'price': 10},
-        ]
-        atk0 = p.base_atk
-        g.step('1')
-        self.assertEqual(p.base_atk, atk0 + 2)
-        g.step('2')
-        self.assertIn('fireball', p.skills)
-        mp0 = p.mana_potions
-        g.step('3')
-        self.assertEqual(p.mana_potions, mp0 + 1)
+    def test_equip_replaces_same_slot_and_removes_old_mods(self):
+        p = Player()
+        sword = _item(slot='weapon', name='铁剑', base={'atk': 10})
+        dagger = _item(slot='weapon', name='匕首', base={'atk': 4})
+        helmet = _item(slot='helmet', name='皮帽', base={'df': 5})
+        old = equip_sys.equip_item(p, sword)
+        self.assertIsNone(old)
+        self.assertEqual(p.mods['atk'], 10)
+        old = equip_sys.equip_item(p, dagger)
+        self.assertIs(old, sword)
+        self.assertEqual(p.mods['atk'], 4)  # 旧武器属性已移除
+        equip_sys.equip_item(p, helmet)
+        self.assertEqual(p.mods['df'], 5)
+        self.assertEqual(len(p.equipment), 2)
+        self.assertEqual(equip_sys.owned_names(p), {'匕首', '皮帽'})
 
-    def test_skill_slot_limit_from_shop(self):
-        g = Game(seed=5)
-        p = g.player
-        p.gold = 5000
-        g._open_shop()
-        ov = g.overlay
-        # 转职固定 3 个技能, 商店最多买 2 个
-        p.bought_skills = MAX_SKILLS - 3
-        ov['stock'] = [{'kind': 'skill', 'sid': 'fireball', 'name': '技能·火球术', 'desc': '', 'price': 10}]
-        g.step('1')
-        self.assertFalse(ov['stock'][0].get('sold'))
-        self.assertIn('技能栏已满', ov['note'])
+    def test_uniqueness_names(self):
+        rng = random.Random(3)
+        item = equip_sys.generate_equipment(rng, 1, tier='silver')
+        again = equip_sys.generate_equipment(rng, 1, tier='silver', exclude_names={item['name']})
+        self.assertIsNotNone(again)
+        self.assertNotEqual(again['name'], item['name'])
 
-    def test_close_shop_and_open_by_bumping_merchant(self):
-        g = Game(seed=6)
-        p = g.player
-        mx, my = g.merchant
-        g.monsters.clear()
-        found = None
-        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            px, py = mx + dx, my + dy
-            if (0 <= px < len(g.grid[0]) and 0 <= py < len(g.grid)
-                    and g.grid[py][px] == FLOOR and (px, py) != (p.x, p.y)):
-                found = (px, py)
-                break
-        self.assertIsNotNone(found)
-        p.x, p.y = found
-        key = {(1, 0): 'd', (-1, 0): 'a', (0, 1): 's', (0, -1): 'w'}[(mx - found[0], my - found[1])]
-        g.step(key)
-        self.assertEqual(g.overlay['type'], 'shop')
-        self.assertEqual((p.x, p.y), found)
-        g.step('q')
-        self.assertIsNone(g.overlay)
+    def test_forge_levels_and_limits(self):
+        p = Player()
+        epic = _item(tier='epic', name='史诗剑', base={'atk': 10})
+        equip_sys.equip_item(p, epic)
+        self.assertTrue(equip_sys.can_forge(epic))
+        self.assertTrue(equip_sys.apply_forge(p, epic))
+        self.assertEqual(epic['level'], 1)
+        self.assertFalse(equip_sys.can_forge(epic))   # 史诗最多 +1
+        self.assertFalse(equip_sys.apply_forge(p, epic))
+        self.assertEqual(epic['mods']['atk'], 12)
+        self.assertEqual(p.mods['atk'], 12)
 
-    def test_reentering_shop_keeps_same_stock(self):
-        g = Game(seed=5)
-        p = g.player
-        p.gold = 1000
-        g._open_shop()
-        ov = g.overlay
-        snapshot = [(it['name'], it['price']) for it in ov['stock']]
-        idx = next(i for i, it in enumerate(ov['stock'], 1) if it['kind'] == 'potion')
-        g.step(str(idx))
-        g.step('q')
-        self.assertIsNone(g.overlay)
-        g._open_shop()
-        self.assertEqual([(it['name'], it['price']) for it in g.overlay['stock']], snapshot)
-        self.assertTrue(g.overlay['stock'][idx - 1]['sold'])
+        god = _item(tier='god', name='神器剑', base={'atk': 10})
+        equip_sys.equip_item(p, god)
+        for _ in range(5):
+            self.assertTrue(equip_sys.apply_forge(p, god))
+        self.assertEqual(god['level'], 5)
+        self.assertFalse(equip_sys.can_forge(god))    # 神器最多 +5
 
-    def test_refresh_count_persists_across_visits(self):
-        g = Game(seed=5)
-        p = g.player
-        p.gold = 1000
-        g._open_shop()
-        g.step('r')
-        cost1 = SHOP_REFRESH_BASE + g.depth * 2
-        self.assertEqual(p.gold, 1000 - cost1)
-        g.step('q')
-        g._open_shop()
-        self.assertEqual(g.overlay['refreshes'], 1)
-        g.step('r')
-        self.assertEqual(p.gold, 1000 - cost1 - (cost1 + 8))
+        silver = _item(tier='silver', name='铁剑', base={'atk': 4})
+        self.assertFalse(equip_sys.can_forge(silver))
+        gold = _item(tier='gold', name='金剑', base={'atk': 6})
+        self.assertFalse(equip_sys.can_forge(gold))
 
-    def test_new_level_gets_fresh_shop(self):
-        g = Game(seed=5)
-        p = g.player
-        p.gold = 1000
-        g._open_shop()
-        g.step('r')
-        g.step('q')
-        g.new_level(g.depth + 1)
-        self.assertIsNone(g.shop)
-        g._open_shop()
-        self.assertEqual(g.overlay['refreshes'], 0)
-        self.assertGreaterEqual(len(g.overlay['stock']), 3)
+    def test_price_grows_with_depth_and_tier(self):
+        rng = random.Random(4)
+        silver = equip_sys.generate_equipment(rng, 1, tier='silver')
+        god = equip_sys.generate_equipment(rng, 10, tier='god')
+        self.assertLess(equip_sys.price_of(silver, 1), equip_sys.price_of(silver, 10))
+        self.assertLess(equip_sys.price_of(silver, 1), equip_sys.price_of(god, 10))
+        self.assertIn('silver', TIERS)
+        self.assertIn('epic', FORGE_BASE_COST)
 
-    def test_cannot_buy_already_owned_skill(self):
-        g = Game(seed=5)
-        p = g.player
-        p.gold = 5000
-        g._open_shop()
-        ov = g.overlay
-        g._learn_skill('fireball')
-        ov['stock'] = [{'kind': 'skill', 'sid': 'fireball', 'name': '技能·火球术', 'desc': '', 'price': 10}]
-        g.step('1')
-        self.assertFalse(ov['stock'][0].get('sold'))
-        self.assertIn('已经学会', ov['note'])
+    def test_depth_tier_weights(self):
+        rng = random.Random(5)
+        d1 = {equip_sys.generate_equipment(rng, 1, slot='weapon')['tier'] for _ in range(30)}
+        self.assertEqual(d1, {'silver'})
+        d10 = {equip_sys.generate_equipment(rng, 10, slot='weapon')['tier'] for _ in range(60)}
+        self.assertNotIn('silver', d10)
+        self.assertTrue(d10 & {'legendary', 'god', 'epic'})
 
 
 if __name__ == '__main__':

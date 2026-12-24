@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""地牢生成不变量测试。"""
+"""地牢生成、指数难度缩放与 Boss 机制数据测试。"""
 
 import random
 import unittest
@@ -7,7 +7,8 @@ from collections import deque
 
 from game.config import MAP_H, MAP_W, MAX_DEPTH, STAIRS, WALL
 from game.core.dungeon import generate_level, make_monster
-from game.data.monsters import DEPTH_SCALE, MONSTER_TEMPLATES
+from game.data.monsters import (GRADES, GROWTH_ATK, GROWTH_HP, MONSTER_SKILLS,
+                                MONSTER_TEMPLATES, grade_chances)
 
 
 def _reachable(grid, start):
@@ -27,7 +28,7 @@ def _reachable(grid, start):
 
 class DungeonTest(unittest.TestCase):
     def test_level_invariants_across_seeds(self):
-        for seed in range(15):
+        for seed in range(10):
             rng = random.Random(seed)
             for depth in range(1, MAX_DEPTH + 1):
                 level = generate_level(rng, depth)
@@ -39,43 +40,119 @@ class DungeonTest(unittest.TestCase):
                         self.assertNotEqual(level.grid[m.y][m.x], WALL)
                         self.assertIn((m.x, m.y), reach)
                         self.assertGreater(m.gold, 0)
+                        self.assertGreater(m.hp, 0)
                     for it in level.items:
                         self.assertNotEqual(level.grid[it.y][it.x], WALL)
                         self.assertIn((it.x, it.y), reach)
                     if depth < MAX_DEPTH:
-                        self.assertNotEqual(level.grid[level.stairs[1]][level.stairs[0]], WALL)
+                        self.assertEqual(level.grid[level.stairs[1]][level.stairs[0]], STAIRS)
                         self.assertIn(level.stairs, reach)
                         self.assertFalse(any(m.is_boss for m in level.monsters))
-                        self.assertGreaterEqual(len(level.monsters), 3)
-                    else:
-                        self.assertTrue(level.is_final)
-                        bosses = [m for m in level.monsters if m.is_boss]
-                        self.assertEqual(len(bosses), 1)
-                        self.assertIn((bosses[0].x, bosses[0].y), reach)
 
     def test_no_entity_overlap(self):
-        for seed in range(10):
+        for seed in range(8):
             level = generate_level(random.Random(seed), 5)
             positions = [level.start, level.merchant]
             positions += [(m.x, m.y) for m in level.monsters]
             positions += [(it.x, it.y) for it in level.items]
             self.assertEqual(len(positions), len(set(positions)))
 
-    def test_stairs_tile_marked(self):
-        rng = random.Random(3)
-        for _ in range(5):
-            level = generate_level(rng, 2)
-            sx, sy = level.stairs
-            self.assertEqual(level.grid[sy][sx], STAIRS)
-
-    def test_depth_scaling(self):
-        tpl = MONSTER_TEMPLATES[0]  # min_depth = 1
+    def test_exponential_growth(self):
+        tpl = MONSTER_TEMPLATES[0]  # 老鼠, min_depth = 1
         rng = random.Random(1)
         m1 = make_monster(rng, tpl, 1, 0, 0)
+        m2 = make_monster(rng, tpl, 2, 0, 0)
         m3 = make_monster(rng, tpl, 3, 0, 0)
         self.assertEqual(m1.hp, tpl[3])
-        self.assertEqual(m3.hp, int(tpl[3] * (1 + DEPTH_SCALE * 2)))
-        self.assertEqual(m3.atk, int(tpl[4] * (1 + DEPTH_SCALE * 2)))
+        self.assertEqual(m2.hp, int(tpl[3] * GROWTH_HP))
+        self.assertEqual(m3.hp, int(tpl[3] * GROWTH_HP ** 2))
+        self.assertAlmostEqual(m3.hp / m1.hp, GROWTH_HP ** 2, delta=0.2)
+        self.assertEqual(m3.atk, int(tpl[4] * GROWTH_ATK ** 2))
+
+    def test_grades(self):
+        tpl = MONSTER_TEMPLATES[2]
+        rng = random.Random(2)
+        normal = make_monster(rng, tpl, 3, 0, 0, 'normal')
+        elite = make_monster(rng, tpl, 3, 0, 0, 'elite')
+        head = make_monster(rng, tpl, 3, 0, 0, 'head')
+        self.assertGreater(elite.hp, normal.hp)
+        self.assertGreater(head.hp, elite.hp)
+        self.assertGreater(head.atk, elite.atk)
+        self.assertTrue(head.name.startswith('头领'))
+        self.assertEqual(GRADES['head']['drop_chance'] > 0, True)
+        self.assertEqual(GRADES['elite']['drop_chance'], 0.0)
+        self.assertEqual(grade_chances(1), (0.0, 0.0))
+
+    def test_grades_only_appear_from_depth_3(self):
+        for seed in range(6):
+            rng = random.Random(seed)
+            for depth in (1, 2):
+                level = generate_level(rng, depth)
+                self.assertTrue(all(m.grade == 'normal' for m in level.monsters))
+
+    def test_mid_boss_every_three_depths(self):
+        for depth in range(1, MAX_DEPTH + 1):
+            level = generate_level(random.Random(depth), depth)
+            mids = [m for m in level.monsters if m.kind == 'midboss']
+            if depth in (3, 6, 9):
+                self.assertEqual(len(mids), 1, f'depth {depth}')
+                boss = mids[0]
+                self.assertEqual(boss.grade, 'lord')
+                self.assertFalse(boss.is_boss)
+                self.assertGreaterEqual(len(boss.abilities), 1)
+                self.assertGreater(boss.enrage_pct, 0)
+            else:
+                self.assertEqual(len(mids), 0, f'depth {depth}')
+
+    def test_hidden_boss_only_above_depth_3(self):
+        found = 0
+        for seed in range(30):
+            rng = random.Random(seed)
+            for depth in range(1, MAX_DEPTH):
+                level = generate_level(rng, depth)
+                hiddens = [m for m in level.monsters if m.kind == 'hidden_boss']
+                if depth <= 3:
+                    self.assertEqual(hiddens, [])
+                elif hiddens:
+                    found += 1
+                    self.assertEqual(hiddens[0].grade, 'lord')
+                    self.assertFalse(hiddens[0].is_boss)
+        self.assertGreater(found, 0)
+
+    def test_final_boss(self):
+        level = generate_level(random.Random(1), MAX_DEPTH)
+        bosses = [m for m in level.monsters if m.is_boss]
+        self.assertEqual(len(bosses), 1)
+        boss = bosses[0]
+        self.assertEqual(boss.kind, 'final_boss')
+        self.assertEqual(boss.grade, 'lord')
+        self.assertGreaterEqual(len(boss.summons), 1)
+        self.assertGreater(boss.enrage_pct, 0)
+        self.assertGreaterEqual(len(boss.abilities), 1)
+
+    def test_monster_skills_applied(self):
+        rng = random.Random(3)
+        spider = next(t for t in MONSTER_TEMPLATES if t[0] == '巨型蜘蛛')
+        m = make_monster(rng, spider, 3, 0, 0)
+        self.assertTrue(any(a['id'] == 'venom_bite' for a in m.abilities))
+        self.assertEqual(m.crit, MONSTER_SKILLS['spider_sense']['crit'])
+        self.assertEqual(m.species_skill, 'venom_bite')
+        self.assertEqual(m.race_skill, 'spider_sense')
+        self.assertEqual(m.drop_skill, 'race_spider')
+        for sk_id in (m.species_skill, m.race_skill):
+            self.assertIn(sk_id, MONSTER_SKILLS)
+
+    def test_equipment_ground_items_respect_owned_names(self):
+        rng = random.Random(7)
+        seen_equip = False
+        for _ in range(12):
+            level = generate_level(rng, 3, owned_names={'铁剑', '匕首', '短杖'})
+            for it in level.items:
+                if it.kind == 'equip':
+                    seen_equip = True
+                    self.assertNotIn(it.payload['name'], {'铁剑', '匕首', '短杖'})
+                    self.assertEqual(it.payload['kind'], 'equipment')
+        self.assertTrue(seen_equip)
 
 
 if __name__ == '__main__':

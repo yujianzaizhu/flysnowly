@@ -4,7 +4,7 @@
 用法:
     python tools/simulate.py [--seeds 200]
 
-Bot 策略: 清光当前层的怪物 → 顺路逛商店购买 → 残血喝药 → 走楼梯下楼;
+Bot 策略: 清光当前层的怪物 → 顺路逛商店购买/铸造升级 → 残血喝药 → 走楼梯下楼;
 每回合优先施放可用的主动技能。用于快速验证数值改动对整体难度的影响。
 """
 
@@ -16,8 +16,9 @@ from collections import Counter, deque
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from game import Game  # noqa: E402
-from game.config import MAP_H, MAP_W, MAX_DEPTH, MAX_SKILLS, SHOP_SKILL_SLOTS, STAIRS, WALL  # noqa: E402
+from game.config import MAP_H, MAP_W, MAX_DEPTH, MAX_SKILLS, STAIRS, WALL  # noqa: E402
 from game.data.skills import SKILLS  # noqa: E402
+from game.systems import equipment as equip_sys, progression, shop as shop_sys  # noqa: E402
 
 DIR_FROM_TO = {(0, -1): 'w', (0, 1): 's', (-1, 0): 'a', (1, 0): 'd'}
 
@@ -65,7 +66,7 @@ def skill_usable(game, sid, adj):
         return game._nearest_visible(sk.get('range', 6)) is not None
     if kind == 'nova':
         near = [m for m in game.monsters if max(abs(m.x - p.x), abs(m.y - p.y)) <= sk.get('radius', 1)]
-        return bool(near) or bool(sk.get('buffs'))
+        return bool(near)
     if kind in ('volley', 'multi'):
         return any((m.x, m.y) in game.visible for m in game.monsters)
     if kind == 'buff':
@@ -128,41 +129,80 @@ def bot_action(game, shop_done):
     return DIR_FROM_TO[step]
 
 
-def shop_action(game, ov):
+def shop_buy_digit(game, ov):
+    """选择下一件要购买的商品; 没有想买的返回 None。"""
     p = game.player
+    owned = equip_sys.owned_names(p)
     for idx, item in enumerate(ov['stock'], 1):
         if item.get('sold') or p.gold < item['price']:
             continue
         kind = item['kind']
-        if kind == 'skill' and (item['sid'] in p.skills or len(p.skills) >= MAX_SKILLS
-                                or p.bought_skills >= SHOP_SKILL_SLOTS):
-            continue
-        if kind == 'potion' and p.potions >= 3:
-            continue
-        if kind == 'mana' and p.mana_potions >= 2:
-            continue
+        if kind == 'equipment':
+            new_item = item['item']
+            if new_item['name'] in owned:
+                continue
+            cur = p.equipment.get(new_item['slot'])
+            if cur is not None and equip_sys.item_score(new_item) <= equip_sys.item_score(cur):
+                continue
+        elif kind == 'skill':
+            if item['sid'] in p.skills or len(p.skills) >= MAX_SKILLS:
+                continue
+        elif kind == 'skill_upgrade':
+            if item['sid'] not in p.skills:
+                continue
+            if progression.skill_level(p, item['sid']) >= progression.max_skill_level(item['sid']):
+                continue
+        elif kind == 'potion':
+            if p.potions >= 3:
+                continue
+        elif kind == 'mana':
+            if p.mana_potions >= 2:
+                continue
+        elif kind == 'elixir':
+            if p.gold < item['price'] + 60:
+                continue
         return str(idx)
-    return 'q'
+    return None
+
+
+def forge_digit(game, options):
+    """选择下一件要铸造升级的装备; 留 40 金币余量, 没有则返回 None。"""
+    p = game.player
+    for idx, item in enumerate(options, 1):
+        if p.gold >= shop_sys.forge_cost(item, game.depth) + 40:
+            return str(idx)
+    return None
 
 
 def run_game(seed, max_steps=40000):
     game = Game(seed=seed)
     shop_done = set()
+    forge_tried = set()
     steps = 0
     while game.status == 'running' and steps < max_steps:
         steps += 1
-        if game.overlay is not None:
-            ov = game.overlay
+        ov = game.overlay
+        if ov is not None:
             if ov['type'] == 'shop':
-                key = shop_action(game, ov)
-                if key == 'q':
+                digit = shop_buy_digit(game, ov)
+                if digit:
+                    game.step(digit)
+                elif id(ov) not in forge_tried and forge_digit(game, shop_sys.forge_options(game.player)):
+                    forge_tried.add(id(ov))
+                    game.step('u')
+                else:
                     shop_done.add(game.depth)
-                game.step(key)
+                    game.step('q')
+            elif ov['type'] == 'forge':
+                digit = forge_digit(game, ov['options'])
+                game.step(digit if digit else 'q')
             elif ov['type'] == 'class':
                 opts = ov['options']
                 game.step(str((seed + ov['lvl']) % len(opts) + 1))
-            else:
+            elif ov['type'] == 'skill':
                 game.step('1')
+            else:
+                game.step('q')
             continue
         game.step(bot_action(game, shop_done))
     return game
@@ -177,16 +217,20 @@ def main(argv=None):
     depths = Counter()
     classes = Counter()
     levels = []
+    tiers = Counter()
     for seed in range(args.seeds):
         game = run_game(seed)
         stats[game.status] += 1
         depths[(game.status, game.depth)] += 1
         classes[game.player.cls or '-'] += 1
         levels.append(game.player.lvl)
+        for item in game.player.equipment.values():
+            tiers[item['tier']] += 1
     print(stats)
     print('平均等级:', round(sum(levels) / len(levels), 2))
     print('深度分布:', dict(sorted(depths.items())))
     print('职业分布:', dict(classes))
+    print('通关/死亡时装备等阶分布:', dict(tiers))
 
 
 if __name__ == '__main__':

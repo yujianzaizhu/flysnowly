@@ -100,15 +100,53 @@ class ProgressionTest(unittest.TestCase):
         self.assertIsNone(g.overlay)
 
     def test_key_level_stats(self):
+        from game.systems.progression import KEY_LEVEL_GAINS
         g = Game(seed=4)
         p = g.player
         before = (p.base_max_hp, p.base_atk, p.base_df, p.base_max_mp)
         _level_player_to(g, 5)
-        self.assertEqual(p.base_max_hp, before[0] + 15)
-        self.assertEqual(p.base_atk, before[1] + 3)
-        self.assertEqual(p.base_df, before[2] + 1)
-        self.assertEqual(p.base_max_mp, before[3] + 6)
+        self.assertEqual(p.base_max_hp, before[0] + KEY_LEVEL_GAINS['base_max_hp'])
+        self.assertEqual(p.base_atk, before[1] + KEY_LEVEL_GAINS['base_atk'])
+        self.assertEqual(p.base_df, before[2] + KEY_LEVEL_GAINS['base_df'])
+        self.assertEqual(p.base_max_mp, before[3] + KEY_LEVEL_GAINS['base_max_mp'])
         self.assertEqual(p.mp, p.max_mp)
+
+    def test_skill_categories_and_max_levels(self):
+        from game.config import MAX_SKILL_LEVELS
+        from game.systems import progression
+        self.assertEqual(progression.max_skill_level('g_sharp'), MAX_SKILL_LEVELS['generic'])
+        self.assertEqual(progression.max_skill_level('heavy_strike'), MAX_SKILL_LEVELS['class'])
+        self.assertEqual(progression.max_skill_level('h_blood_rage'), MAX_SKILL_LEVELS['hidden'])
+        self.assertEqual(progression.max_skill_level('race_rat'), MAX_SKILL_LEVELS['race'])
+        self.assertEqual(SKILLS['g_sharp']['cat'], 'generic')
+        self.assertEqual(SKILLS['heavy_strike']['cat'], 'class')
+        self.assertEqual(SKILLS['h_blood_rage']['cls'], 'berserker')
+
+    def test_skill_upgrade_scales_effects(self):
+        from game.systems import progression
+        g = Game(seed=4)
+        p = g.player
+        g._learn_skill('toughness')   # 被动: hp_pct 25, df 2
+        self.assertEqual(progression.skill_level(p, 'toughness'), 1)
+        self.assertEqual(p.mods['df'], 2)
+        result, _ = progression.learn_skill(p, 'toughness')  # 已拥有 → 升级
+        self.assertEqual(result, 'upgraded')
+        self.assertEqual(progression.skill_level(p, 'toughness'), 2)
+        # 2 级: df 2 * 1.15 → 2 (round 2.3), hp_pct 25 * 1.15 = 29
+        self.assertEqual(p.mods['hp_pct'], 29)
+        for _ in range(10):
+            progression.upgrade_skill(p, 'toughness')
+        self.assertEqual(progression.skill_level(p, 'toughness'), 5)  # 专属技能上限 5 级
+        result, _ = progression.upgrade_skill(p, 'toughness')
+        self.assertEqual(result, 'maxed')
+
+    def test_generic_skill_max_three(self):
+        from game.systems import progression
+        g = Game(seed=4)
+        g._learn_skill('g_sharp')
+        for _ in range(5):
+            progression.upgrade_skill(g.player, 'g_sharp')
+        self.assertEqual(progression.skill_level(g.player, 'g_sharp'), 3)
 
 
 if __name__ == '__main__':

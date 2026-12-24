@@ -4,28 +4,34 @@
 Game 只负责维护状态并把规则组合起来:
     - 关卡/视野: core.dungeon / core.fov
     - 战斗与数值: systems.combat
-    - 成长与转职: systems.progression
-    - 技能目标选择: systems.skills
-    - 商店: systems.shop
+    - 装备: systems.equipment
+    - 成长与转职/技能等级: systems.progression
+    - 技能目标选择与缩放: systems.skills
+    - 商店/铸造: systems.shop
     - 界面渲染: ui.render (通过 build_screen 委托)
 """
 
 import random
 from collections import deque
 
-from .config import (FOV_RADIUS, LOG_LINES, MAP_H, MAP_W, STAIRS, WALL,
-                     exp_for_level)
+from .config import (FOV_RADIUS, LOG_LINES, MAP_H, MAP_W, MAX_SKILLS,
+                     SKILL_CAT_LABELS, STAIRS, WALL, exp_for_level)
+from .core import dungeon
 from .core.dungeon import generate_level
-from .core.entities import Player
+from .core.entities import Item, Player
 from .core.fov import compute_visible, has_los as _has_los
 from .core.geometry import DIRS
 from .data.classes import CLASSES
+from .data.monsters import GRADES, MONSTER_SKILLS, display_color
 from .data.skills import SKILLS
-from .systems import combat, progression, skills as skill_sys, shop as shop_sys
+from .systems import combat, equipment as equip_sys, progression, skills as skill_sys, shop as shop_sys
 
 OVERLAY_CLASS = 'class'
 OVERLAY_SKILL = 'skill'
 OVERLAY_SHOP = 'shop'
+OVERLAY_FORGE = 'forge'
+OVERLAY_CHARACTER = 'character'
+OVERLAY_BESTIARY = 'bestiary'
 
 
 class Game:
@@ -50,7 +56,7 @@ class Game:
 
     def new_level(self, depth):
         self.depth = depth
-        level = generate_level(self.rng, depth)
+        level = generate_level(self.rng, depth, owned_names=equip_sys.owned_names(self.player))
         self.grid = level.grid
         self.monsters = level.monsters
         self.items = level.items
@@ -65,8 +71,12 @@ class Game:
         self.add_msg(f'你来到了地牢第 {depth} 层, 这层有地牢商人 (&)。', 'cyan')
         if level.is_final:
             self.add_msg('空气中弥漫着邪恶的气息, 魔王就在这一层!', 'bright_red')
+        elif level.mid_boss is not None:
+            self.add_msg(f'本层有道中 boss【{level.mid_boss.name}】, 小心!', 'bright_red')
         else:
             self.add_msg('找到楼梯 (>) 继续深入。', 'gray')
+        if level.hidden_boss is not None:
+            self.add_msg('你感到本层隐藏着危险的气息……', 'bright_magenta')
         self.update_fov()
 
     def has_los(self, x0, y0, x1, y1):
@@ -76,6 +86,30 @@ class Game:
         p = self.player
         self.visible = compute_visible(self.grid, p.x, p.y, FOV_RADIUS)
         self.explored |= self.visible
+        for m in self.monsters:
+            if (m.x, m.y) in self.visible:
+                self._record_bestiary(m)
+
+    def _record_bestiary(self, m):
+        """记录交手过的怪物信息 (图鉴按种族归类, 保留更强的快照)。"""
+        key = m.base_name or m.name
+        skills = []
+        for sid in (m.species_skill, m.race_skill):
+            sk = MONSTER_SKILLS.get(sid)
+            if sk:
+                skills.append(f'{sk["name"]}({"主动" if sk["type"] == "active" else "被动"})')
+        drop = SKILLS[m.drop_skill]['name'] if m.drop_skill else ''
+        kind_label = {'midboss': '道中boss', 'hidden_boss': '隐藏boss', 'final_boss': '最终boss'}.get(m.kind, '')
+        entry = {
+            'name': key, 'sym': m.sym, 'color': display_color(m.grade, m.kind, m.color),
+            'grade': GRADES.get(m.grade, {}).get('label', '普通'),
+            'kind': kind_label,
+            'hp': m.max_hp, 'atk': m.atk, 'df': m.df, 'xp': m.xp,
+            'skills': skills, 'drop': drop, 'desc': m.desc,
+        }
+        old = self.player.bestiary.get(key)
+        if old is None or entry['hp'] > old['hp'] or (entry['kind'] and not old['kind']):
+            self.player.bestiary[key] = entry
 
     # ---------- 回合逻辑 ----------
 
@@ -94,6 +128,12 @@ class Game:
             self.status = 'quit'
             return self.status
         p = self.player
+        if k == 'c':
+            self.overlay = {'type': OVERLAY_CHARACTER, 'page': 0}
+            return self.status
+        if k == 'b':
+            self.overlay = {'type': OVERLAY_BESTIARY, 'page': 0}
+            return self.status
         if k == 'p':
             self._drink_potion(heal=True)
             return self.status
@@ -167,27 +207,40 @@ class Game:
     # ---------- 玩家攻击与击杀 ----------
 
     def _player_attack(self, m):
-        total, crit, healed = self._strike_monster(m, mult=1.0)
-        mark = '暴击! ' if crit else ''
-        self.add_msg(f'{mark}你攻击 {m.name}, 造成 {total} 点伤害。', 'bright_yellow' if crit else 'bright_white')
+        self._record_bestiary(m)
+        total, crit, healed, dodged = self._strike_monster(m, mult=1.0)
+        if dodged and total == 0:
+            self.add_msg(f'{m.name} 闪避了你的攻击!', 'gray')
+        else:
+            mark = '暴击! ' if crit else ''
+            self.add_msg(f'{mark}你攻击 {m.name}, 造成 {total} 点伤害。', 'bright_yellow' if crit else 'bright_white')
         if healed > 0:
             self.add_msg(f'你吸取了 {healed} 点生命。', 'bright_green')
         if m.hp <= 0:
             self._on_monster_killed(m)
 
     def _strike_monster(self, m, mult=1.0, bonus=0, spell=False, hits=1, drain=0, def_scale=0):
-        """对单个怪物进行一次或多次攻击结算, 返回 (总伤害, 是否暴击, 吸血回复量)。"""
+        """对单个怪物进行一次或多次攻击结算。
+
+        返回 (总伤害, 是否暴击, 吸血回复量, 是否出现闪避)。
+        """
         p = self.player
         total = 0
         crit = False
+        dodged = False
         for _ in range(hits):
             if m.hp <= 0:
                 break
+            if m.dodge > 0 and self.rng.randint(1, 100) <= min(60, m.dodge):
+                dodged = True
+                continue
             dmg, is_crit = combat.roll_hit(
                 p.atk, m.df, self.rng, mult=mult, bonus=bonus + p.df * def_scale,
                 spell_pct=p.mod('spell_pct') if spell else 0,
                 execute=p.mod('execute'), target_low=m.hp * 100 <= m.max_hp * 30,
                 crit=p.mod('crit'), crit_mult=p.mod('crit_mult'))
+            if m.dmg_reduce > 0:
+                dmg = max(1, int(dmg * (100 - min(75, m.dmg_reduce)) / 100))
             crit = crit or is_crit
             m.hp -= dmg
             total += dmg
@@ -196,7 +249,7 @@ class Game:
         if total > 0 and pct > 0 and p.hp < p.max_hp:
             healed = min(max(1, int(total * pct / 100)), p.max_hp - p.hp)
             p.hp += healed
-        return total, crit, healed
+        return total, crit, healed, dodged
 
     def _on_monster_killed(self, m):
         if m in self.monsters:
@@ -213,8 +266,41 @@ class Game:
         if m.is_boss:
             self.add_msg('你击败了魔王, 地牢重获和平!', 'bright_yellow')
             self.status = 'won'
-        else:
-            self._gain_exp(m.xp)
+            return
+        self._roll_drops(m)
+        self._gain_exp(m.xp)
+
+    def _roll_drops(self, m):
+        """头领 / 领主 概率掉落装备, 小概率掉落该怪物的种族技能。"""
+        if m.grade not in ('head', 'lord'):
+            return
+        p = self.player
+        g = GRADES[m.grade]
+        if self.rng.random() < g['drop_chance']:
+            owned = equip_sys.owned_names(p) | {it.payload['name'] for it in self.items
+                                                if it.kind == 'equip' and it.payload}
+            item = equip_sys.generate_equipment(self.rng, self.depth, exclude_names=owned)
+            if item is not None:
+                self.items.append(Item(m.x, m.y, 'equip', 0, payload=item))
+                self.add_msg(f'{m.name} 掉落了 {equip_sys.full_name(item)}!', 'bright_cyan')
+        if m.drop_skill and self.rng.random() < g['skill_chance']:
+            sk = SKILLS[m.drop_skill]
+            if m.drop_skill in p.skills:
+                result, _ = progression.learn_skill(p, m.drop_skill)
+                if result == 'upgraded':
+                    lvl = progression.skill_level(p, m.drop_skill)
+                    self.add_msg(f'{m.name} 掉落了种族技能【{sk["name"]}】, 升到 Lv.{lvl}!', 'bright_green')
+                else:
+                    gold = 20 + self.depth * 10
+                    p.gold += gold
+                    self.add_msg(f'【{sk["name"]}】已满级, 折算为 {gold} 金币。', 'yellow')
+            elif len(p.skills) < MAX_SKILLS:
+                progression.learn_skill(p, m.drop_skill)
+                self.add_msg(f'{m.name} 掉落了种族技能【{sk["name"]}】! {sk["desc"]}', 'bright_green')
+            else:
+                gold = 20 + self.depth * 10
+                p.gold += gold
+                self.add_msg(f'技能栏已满, 种族技能【{sk["name"]}】折算为 {gold} 金币。', 'yellow')
 
     # ---------- 成长与转职 ----------
 
@@ -262,11 +348,13 @@ class Game:
         self._activate_next_overlay()
 
     def _learn_skill(self, sid):
-        sk = progression.learn_skill(self.player, sid)
+        result, sk = progression.learn_skill(self.player, sid)
+        lvl = progression.skill_level(self.player, sid)
+        cat = SKILL_CAT_LABELS.get(sk.get('cat', 'class'), '专属')
         if sk['type'] == 'passive':
-            self.add_msg(f'你学会了被动技能【{sk["name"]}】: {sk["desc"]}', 'bright_green')
+            self.add_msg(f'学会了{cat}被动技能【{sk["name"]}】 Lv.{lvl}: {sk["desc"]}', 'bright_green')
         else:
-            self.add_msg(f'你学会了主动技能【{sk["name"]}】(按数字键使用, 法力 {sk["cost"]}): {sk["desc"]}', 'bright_cyan')
+            self.add_msg(f'学会了{cat}主动技能【{sk["name"]}】(法力 {sk["cost"]}): {sk["desc"]}', 'bright_cyan')
 
     # ---------- 主动技能 ----------
 
@@ -293,21 +381,30 @@ class Game:
         if error:
             self.add_msg(error, 'gray')
             return
+        lvl = progression.skill_level(p, sid)
         p.mp -= sk['cost']
-        self.add_msg(f'你使用了【{name}】!', 'bright_cyan')
-        for bkey, bval, bturns in sk.get('buffs', ()):
+        self.add_msg(f'你使用了【{name}】Lv.{lvl}!', 'bright_cyan')
+        for bkey, bval, bturns in skill_sys.scale_buffs(sk.get('buffs', ()), lvl):
             self._apply_buff(bkey, bval, bturns)
         if sk.get('heal_pct') or sk.get('heal'):
-            healed = min(int(p.max_hp * sk.get('heal_pct', 0) / 100) + sk.get('heal', 0), p.max_hp - p.hp)
+            heal_pct = skill_sys.scale_int(sk.get('heal_pct', 0), lvl)
+            heal_flat = skill_sys.scale_int(sk.get('heal', 0), lvl)
+            healed = min(int(p.max_hp * heal_pct / 100) + heal_flat, p.max_hp - p.hp)
             if healed > 0:
                 p.hp += healed
                 self.add_msg(f'你回复了 {healed} 点生命。', 'bright_green')
         for m in targets:
-            total, crit, healed = self._strike_monster(
-                m, mult=sk.get('mult', 1.0), bonus=sk.get('bonus', 0), spell=sk.get('spell', False),
-                hits=sk.get('hits', 1), drain=sk.get('drain', 0), def_scale=sk.get('def_scale', 0))
-            mark = '暴击! ' if crit else ''
-            self.add_msg(f'{mark}{name} 对 {m.name} 造成 {total} 点伤害。', 'bright_yellow' if crit else 'bright_white')
+            self._record_bestiary(m)
+            total, crit, healed, dodged = self._strike_monster(
+                m, mult=skill_sys.scale_mult(sk.get('mult', 1.0), lvl),
+                bonus=skill_sys.scale_int(sk.get('bonus', 0), lvl),
+                spell=sk.get('spell', False), hits=sk.get('hits', 1), drain=sk.get('drain', 0),
+                def_scale=sk.get('def_scale', 0))
+            if dodged and total == 0:
+                self.add_msg(f'{m.name} 闪避了【{name}】!', 'gray')
+            else:
+                mark = '暴击! ' if crit else ''
+                self.add_msg(f'{mark}{name} 对 {m.name} 造成 {total} 点伤害。', 'bright_yellow' if crit else 'bright_white')
             if healed > 0:
                 self.add_msg(f'你吸取了 {healed} 点生命。', 'bright_green')
             if m.hp <= 0:
@@ -317,14 +414,17 @@ class Game:
                 m.stun = max(m.stun, sk['stun'])
                 self.add_msg(f'{m.name} 被眩晕了!', 'bright_cyan')
             if sk.get('dot'):
-                m.dot_turns, m.dot_dmg = sk['dot']
+                m.dot_turns, m.dot_dmg = skill_sys.scale_dot(sk['dot'], lvl)
                 self.add_msg(f'{m.name} 陷入持续伤害!', 'bright_green')
         self._end_player_turn()
 
     def _end_player_turn(self):
-        """玩家行动后的统一结算: 怪物行动 → 增益倒计时 → 回蓝/回血。"""
+        """玩家行动后的统一结算: 怪物行动 → 玩家持续伤害 → 增益倒计时 → 回蓝/回血。"""
         if self.status == 'running':
             self.monster_turn()
+        if self.status != 'running':
+            return
+        self._tick_player_dot()
         if self.status != 'running':
             return
         p = self.player
@@ -338,7 +438,18 @@ class Game:
         if hp_regen and p.hp < p.max_hp:
             p.hp = min(p.max_hp, p.hp + hp_regen)
 
-    # ---------- 界面交互 (转职 / 技能选择 / 商店) ----------
+    def _tick_player_dot(self):
+        p = self.player
+        if p.dot_turns > 0:
+            p.hp -= p.dot_dmg
+            p.dot_turns -= 1
+            self.add_msg(f'你受到持续伤害 {p.dot_dmg} 点!', 'red')
+            if p.hp <= 0:
+                p.hp = 0
+                self.status = 'dead'
+                self.add_msg('你被持续伤害击倒了……', 'bright_red')
+
+    # ---------- 界面交互 (转职 / 技能选择 / 商店 / 铸造 / 属性 / 图鉴) ----------
 
     def _handle_overlay(self, key):
         ov = self.overlay
@@ -364,6 +475,17 @@ class Game:
                 ov['note'] = '按 1/2/3 选择技能, 按 r 重新随机。'
         elif ov['type'] == OVERLAY_SHOP:
             self._handle_shop_key(k, key, ov)
+        elif ov['type'] == OVERLAY_FORGE:
+            self._handle_forge_key(k, key, ov)
+        elif ov['type'] in (OVERLAY_CHARACTER, OVERLAY_BESTIARY):
+            # 页数由渲染时计算并写回 overlay (ov['pages'])
+            pages = max(1, ov.get('pages', 1))
+            if k in ('q', 'c', 'b', '\r', '\n') or key == 'ESC':
+                self._close_overlay()
+            elif k in ('d', 'n', 'RIGHT', 'DOWN'):
+                ov['page'] = (ov.get('page', 0) + 1) % pages
+            elif k in ('a', 'p', 'LEFT', 'UP'):
+                ov['page'] = (ov.get('page', 0) - 1) % pages
 
     def _reroll_skill_options(self, ov):
         cost = progression.skill_reroll_cost(ov['rerolls'])
@@ -404,6 +526,13 @@ class Game:
             else:
                 ov['note'] = f'金币不足! 刷新商品需要 {cost} 金币。'
             return
+        if k == 'u':
+            options = shop_sys.forge_options(self.player)
+            if not options:
+                ov['note'] = '没有可铸造升级的装备 (史诗/传说/神器可在商店铸造)。'
+            else:
+                self.overlay = {'type': OVERLAY_FORGE, 'options': options, 'note': ''}
+            return
         if k.isdigit():
             idx = int(k) - 1
             if not (0 <= idx < len(ov['stock'])):
@@ -414,10 +543,27 @@ class Game:
             if reason:
                 ov['note'] = reason
             else:
-                shop_sys.buy(self.player, item)
-                ov['note'] = f'你购买了 {item["name"]}!'
+                ov['note'] = shop_sys.buy(self.player, item)
         else:
-            ov['note'] = '按数字键购买, r 刷新商品, q 离开。'
+            ov['note'] = '数字键购买  u 铸造升级  r 刷新  q 离开'
+
+    def _handle_forge_key(self, k, raw_key, ov):
+        if k in ('q', 'u') or raw_key == 'ESC' or k in ('\r', '\n'):
+            self.overlay = self.shop
+            return
+        if k.isdigit():
+            idx = int(k) - 1
+            if not (0 <= idx < len(ov['options'])):
+                ov['note'] = '没有可升级的装备。'
+                return
+            item = ov['options'][idx]
+            ok, msg = shop_sys.forge(self.player, item, self.depth)
+            ov['note'] = msg
+            ov['options'] = shop_sys.forge_options(self.player)
+            if not ov['options'] and ok:
+                ov['note'] = msg + ' 已没有可升级的装备。'
+        else:
+            ov['note'] = '按数字键铸造升级, q 返回商店。'
 
     # ---------- 拾取 ----------
 
@@ -434,12 +580,18 @@ class Game:
             elif it.kind == 'gold':
                 p.gold += it.value
                 self.add_msg(f'你捡到 {it.value} 枚金币。', 'yellow')
-            elif it.kind == 'sword':
-                p.mods['atk'] += it.value
-                self.add_msg(f'你捡到一把利剑, 攻击 +{it.value}!', 'bright_cyan')
-            elif it.kind == 'armor':
-                p.mods['df'] += it.value
-                self.add_msg(f'你捡到一件护甲, 防御 +{it.value}!', 'bright_blue')
+            elif it.kind == 'equip' and it.payload:
+                item = it.payload
+                if item['name'] in equip_sys.owned_names(p):
+                    gold = max(1, equip_sys.price_of(item, self.depth) // 2)
+                    p.gold += gold
+                    self.add_msg(f'重复的 {item["name"]} 已折算为 {gold} 金币。', 'yellow')
+                else:
+                    old = equip_sys.equip_item(p, item)
+                    if old is not None:
+                        self.add_msg(f'装备了 {equip_sys.full_name(item)}, 替换了 {old["name"]}!', 'bright_cyan')
+                    else:
+                        self.add_msg(f'装备了 {equip_sys.full_name(item)} ({equip_sys.mods_text(item)})!', 'bright_cyan')
 
     # ---------- 怪物行动 ----------
 
@@ -470,20 +622,83 @@ class Game:
             if m.stun > 0:
                 m.stun -= 1
                 self.add_msg(f'{m.name} 被眩晕, 无法行动!', 'bright_cyan')
+                self._tick_monster(m)
                 continue
+            if m.regen > 0 and m.hp < m.max_hp:
+                heal = min(m.max_hp - m.hp, max(1, int(m.max_hp * m.regen / 100)))
+                m.hp += heal
+                self.add_msg(f'{m.name} 恢复了 {heal} 点生命。', 'bright_green')
+            self._check_summons(m)
             p = self.player
             dist = max(abs(m.x - p.x), abs(m.y - p.y))
-            if not m.aggro and dist <= 8 and self.has_los(m.x, m.y, p.x, p.y):
+            aggro_range = 5 if m.kind == 'hidden_boss' else 8
+            if not m.aggro and dist <= aggro_range and self.has_los(m.x, m.y, p.x, p.y):
                 m.aggro = True
+                self._record_bestiary(m)
                 self.add_msg(f'{m.name} 发现了你!', 'yellow')
             if not m.aggro:
                 if self.rng.random() < 0.25:
                     self._monster_wander(m)
+                self._tick_monster(m)
                 continue
             if dist == 1:
-                self._monster_attack(m)
+                self._monster_act(m)
             else:
                 self._monster_chase(m)
+            self._tick_monster(m)
+
+    def _tick_monster(self, m):
+        for sid in list(m.cooldowns):
+            if m.cooldowns[sid] > 0:
+                m.cooldowns[sid] -= 1
+        if m.atk_buff_turns > 0:
+            m.atk_buff_turns -= 1
+            if m.atk_buff_turns == 0:
+                m.atk_buff_pct = 0
+
+    def _check_summons(self, m):
+        for s in m.summons:
+            if s.get('done'):
+                continue
+            if m.hp <= m.max_hp * s['pct']:
+                s['done'] = True
+                spawned = 0
+                for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)):
+                    if spawned >= s['count']:
+                        break
+                    nx, ny = m.x + dx, m.y + dy
+                    if 0 <= nx < MAP_W and 0 <= ny < MAP_H and not self._is_blocked(nx, ny):
+                        tpl_name = s['templates'][spawned % len(s['templates'])]
+                        minion = dungeon.spawn_summon(self.rng, tpl_name, self.depth, nx, ny)
+                        minion.aggro = True
+                        self.monsters.append(minion)
+                        spawned += 1
+                if spawned:
+                    self.add_msg(f'{m.name} 召唤了 {spawned} 个援军!', 'bright_red')
+
+    def _monster_act(self, m):
+        """怪物相邻时的行动: 优先使用冷却完毕的主动技能, 否则普通攻击。"""
+        for ab in m.abilities:
+            if m.cooldowns.get(ab['id'], 0) > 0:
+                continue
+            kind = ab.get('kind')
+            if kind in ('heavy', 'poison'):
+                m.cooldowns[ab['id']] = ab.get('cooldown', 3)
+                self._monster_attack(m, mult=ab.get('mult', 1.0), skill_name=ab['name'], dot=ab.get('dot'))
+                return
+            if kind == 'heal' and m.hp < m.max_hp * 0.8:
+                m.cooldowns[ab['id']] = ab.get('cooldown', 4)
+                heal = min(m.max_hp - m.hp, max(1, int(m.max_hp * ab.get('pct', 10) / 100)))
+                m.hp += heal
+                self.add_msg(f'{m.name} 使用【{ab["name"]}】, 恢复了 {heal} 点生命!', 'bright_green')
+                return
+            if kind == 'buff' and m.atk_buff_turns <= 0:
+                m.cooldowns[ab['id']] = ab.get('cooldown', 5)
+                m.atk_buff_pct = ab.get('atk_pct', 25)
+                m.atk_buff_turns = ab.get('turns', 3) + 1
+                self.add_msg(f'{m.name} 使用【{ab["name"]}】, 攻击力大幅提升!', 'yellow')
+                return
+        self._monster_attack(m)
 
     def _monster_chase(self, m):
         p = self.player
@@ -511,28 +726,44 @@ class Game:
                 m.x, m.y = nx, ny
                 return
 
-    def _monster_attack(self, m):
+    def _monster_attack(self, m, mult=1.0, skill_name=None, dot=None):
         p = self.player
-        if m.is_boss and not m.enraged and m.hp * 2 <= m.max_hp:
+        if m.enrage_pct and not m.enraged and m.hp <= m.max_hp * m.enrage_pct:
             m.enraged = True
-            m.atk = int(m.atk * 1.35)
+            m.atk = int(m.atk * (1 + m.enrage_atk_pct / 100))
             self.add_msg(f'{m.name} 愤怒了! 攻击力大幅提升!', 'bright_red')
+        self._record_bestiary(m)
         if combat.roll_dodge(p.mod('dodge'), self.rng):
             self.add_msg(f'你闪避了 {m.name} 的攻击!', 'bright_cyan')
             return
+        eff_atk = m.atk * (1 + m.atk_buff_pct / 100)
+        crit = False
+        if m.crit > 0 and self.rng.randint(1, 100) <= min(60, m.crit):
+            crit = True
+            mult *= 1.6
         dmg, mp_spent, absorbed = combat.monster_damage(
-            m.atk, p.df, self.rng, dmg_reduce=p.mod('dmg_reduce'),
-            mana_shield=p.mod('mana_shield'), mp=p.mp)
+            int(eff_atk), p.df, self.rng, dmg_reduce=p.mod('dmg_reduce'),
+            mana_shield=p.mod('mana_shield'), mp=p.mp, mult=mult)
         if absorbed > 0:
             p.mp -= mp_spent
             self.add_msg(f'魔力护盾吸收了 {absorbed} 点伤害。', 'bright_cyan')
         p.hp -= dmg
-        self.add_msg(f'{m.name} 攻击你, 造成 {dmg} 点伤害!', 'red')
+        mark = '暴击! ' if crit else ''
+        if skill_name:
+            self.add_msg(f'{mark}{m.name} 使用【{skill_name}】攻击你, 造成 {dmg} 点伤害!', 'red')
+        else:
+            self.add_msg(f'{mark}{m.name} 攻击你, 造成 {dmg} 点伤害!', 'red')
+        if m.lifesteal > 0 and dmg > 0 and m.hp < m.max_hp:
+            heal = min(m.max_hp - m.hp, max(1, int(dmg * m.lifesteal / 100)))
+            m.hp += heal
         if p.hp <= 0:
             p.hp = 0
             self.status = 'dead'
             self.add_msg(f'你被 {m.name} 击败了……', 'bright_red')
             return
+        if dot:
+            p.dot_turns, p.dot_dmg = dot
+            self.add_msg(f'你受到诅咒, 每回合损失 {dot[1]} 点生命!', 'red')
         thorns = p.mod('thorns')
         if thorns > 0 and m in self.monsters:
             tdmg = combat.thorns_damage(p.atk, thorns, m.df)

@@ -1,10 +1,28 @@
 # -*- coding: utf-8 -*-
-"""商店: 商品生成、购买与刷新规则。"""
+"""商店: 商品生成、购买、技能升级、装备铸造与刷新规则。
 
-from ..config import MAX_SKILLS, SHOP_REFRESH_BASE, SHOP_SKILL_SLOTS
-from ..data.shop import ELIXIRS, ELIXIR_STAT_LABELS, WEAPONS
-from ..data.skills import SKILLS, describe_mods
-from .progression import learn_skill
+商品规则:
+    - 每层商品数 = 4 + (层数-1)//3  (1 层 4 件, 4 层 5 件, 7 层 6 件, 10 层 7 件)
+    - 第 1 层保证出售 1 个通用技能; 其他层: 小概率通用技能, 极小概率隐藏技能 (10 级后解锁)
+    - 10 级后: 额外出售 1 个"技能升级"商品 (占用一个商品位)
+    - 其余商品为装备 (等阶与价格随层数提升) 以及药水 / 属性药剂
+    - 商店额外提供"铸造升级"选项 (u): 史诗最多 +1, 传说最多 +3, 神器最多 +5
+    - 刷新商品 (r) 花金币重新生成整批库存
+"""
+
+from ..config import HIDDEN_SKILL_LEVEL, MAX_SKILLS, SHOP_REFRESH_BASE
+from ..data.shop import ELIXIRS, ELIXIR_STAT_LABELS
+from ..data.skills import SKILLS
+from . import equipment as equip_sys
+from . import progression
+
+GENERIC_SKILL_CHANCE = 0.20     # 其他层出现通用技能的概率
+HIDDEN_SKILL_CHANCE = 0.04      # 10 级后出现隐藏技能的概率
+
+
+def stock_size(depth):
+    """每层商店的商品数量: 1 层 4 件, 每 3 层 +1 件。"""
+    return 4 + (depth - 1) // 3
 
 
 def refresh_cost(depth, refreshes):
@@ -12,94 +30,140 @@ def refresh_cost(depth, refreshes):
     return SHOP_REFRESH_BASE + depth * 2 + 8 * refreshes
 
 
-def generate_stock(player, depth, rng):
-    """生成一名商人当前出售的商品列表 (最多 4 件)。
+def _new_skill_price(sk, depth):
+    cat = sk.get('cat', 'class')
+    base = {'generic': 32, 'hidden': 90, 'class': 50}.get(cat, 45)
+    return base + depth * 5 + max(0, sk.get('cost', 0))
 
-    商品字典字段: kind, name, desc, price, 以及按类型附加的 payload (mods/sid/stat/value)。
-    """
-    stock = []
-    used_weapons = set()
-    used_skills = set()
 
-    def add_skill():
-        if player.bought_skills >= SHOP_SKILL_SLOTS:
+def skill_upgrade_cost(sid, level, depth):
+    cat = SKILLS[sid].get('cat', 'class')
+    base = {'generic': 35, 'class': 65, 'hidden': 100, 'race': 60}.get(cat, 50)
+    return base * level + depth * 5
+
+
+def _add_skill_item(stock, player, depth, rng, cat):
+    if len(player.skills) >= MAX_SKILLS:
+        return False
+    if cat == 'hidden':
+        if player.lvl < HIDDEN_SKILL_LEVEL or not player.cls:
             return False
-        cands = [sid for sid in SKILLS if sid not in player.skills and sid not in used_skills]
-        if not cands:
-            return False
-        sid = rng.choice(cands)
-        sk = SKILLS[sid]
-        used_skills.add(sid)
-        price = (55 if sk['type'] == 'active' else 45) + depth * 8
-        stock.append({'kind': 'skill', 'sid': sid, 'name': f'技能·{sk["name"]}', 'desc': sk['desc'], 'price': price})
-        return True
+        pool = [sid for sid, sk in SKILLS.items()
+                if sk.get('cat') == 'hidden' and sk.get('cls') == player.cls and sid not in player.skills]
+    else:
+        pool = [sid for sid, sk in SKILLS.items()
+                if sk.get('cat') == 'generic' and sid not in player.skills]
+    if not pool:
+        return False
+    sid = rng.choice(pool)
+    sk = SKILLS[sid]
+    stock.append({'kind': 'skill', 'sid': sid, 'name': f'技能·{sk["name"]}', 'desc': sk['desc'],
+                  'price': _new_skill_price(sk, depth)})
+    return True
 
-    def add_weapon():
-        cands = [w for w in WEAPONS if w[3] <= depth <= w[3] + 3 and w[0] not in used_weapons]
-        if not cands:
-            cands = [w for w in WEAPONS if w[0] not in used_weapons]
-        if not cands:
-            return False
-        wname, mods, price, _ = rng.choice(cands)
-        used_weapons.add(wname)
-        stock.append({'kind': 'weapon', 'name': wname, 'desc': describe_mods(mods), 'mods': dict(mods), 'price': price})
-        return True
 
-    add_skill()
-    add_weapon()
+def _add_upgrade_item(stock, player, depth, rng):
+    cands = [sid for sid in player.skills
+             if progression.skill_level(player, sid) < progression.max_skill_level(sid)]
+    if not cands:
+        return False
+    sid = rng.choice(cands)
+    sk = SKILLS[sid]
+    lvl = progression.skill_level(player, sid)
+    stock.append({'kind': 'skill_upgrade', 'sid': sid, 'name': f'升级·{sk["name"]}',
+                  'desc': f'{sk["name"]} 升到 Lv.{lvl + 1}/{progression.max_skill_level(sid)}: {sk["desc"]}',
+                  'price': skill_upgrade_cost(sid, lvl, depth)})
+    return True
+
+
+def _add_equipment_item(stock, player, depth, rng):
+    used = equip_sys.owned_names(player) | {it['item']['name'] for it in stock if it['kind'] == 'equipment'}
+    item = equip_sys.generate_equipment(rng, depth, exclude_names=used)
+    if item is None:
+        return False
+    stock.append({'kind': 'equipment', 'item': item, 'name': equip_sys.full_name(item),
+                  'desc': equip_sys.mods_text(item), 'price': equip_sys.price_of(item, depth)})
+    return True
+
+
+def _add_potion(stock, depth):
     stock.append({'kind': 'potion', 'name': '治疗药水', 'desc': '恢复 50% 最大生命', 'price': 12 + depth * 2})
 
-    if rng.random() < 0.75:
-        choice = rng.choice(['mana', 'elixir', 'weapon', 'skill', 'potion'])
-        ok = False
-        if choice == 'mana':
-            stock.append({'kind': 'mana', 'name': '法力药水', 'desc': '恢复 60% 最大法力', 'price': 10 + depth * 2})
-            ok = True
-        elif choice == 'elixir':
+
+def generate_stock(player, depth, rng):
+    """生成一名商人当前出售的商品列表 (数量 = stock_size(depth))。"""
+    n = stock_size(depth)
+    stock = []
+
+    # 技能: 第 1 层必出通用技能; 其他层小概率通用技能 / 极小概率隐藏技能
+    if depth == 1:
+        _add_skill_item(stock, player, depth, rng, 'generic')
+    elif player.lvl >= HIDDEN_SKILL_LEVEL and rng.random() < HIDDEN_SKILL_CHANCE:
+        if not _add_skill_item(stock, player, depth, rng, 'hidden'):
+            _add_skill_item(stock, player, depth, rng, 'generic')
+    elif rng.random() < GENERIC_SKILL_CHANCE:
+        _add_skill_item(stock, player, depth, rng, 'generic')
+
+    # 10 级后: 技能升级商品 (占一个商品位)
+    if player.lvl >= HIDDEN_SKILL_LEVEL and len(stock) < n:
+        _add_upgrade_item(stock, player, depth, rng)
+
+    # 固定的治疗药水
+    _add_potion(stock, depth)
+
+    # 其余位置: 装备为主, 少量法力药水 / 属性药剂
+    while len(stock) < n:
+        roll = rng.random()
+        if roll < 0.72:
+            if not _add_equipment_item(stock, player, depth, rng):
+                break
+        elif roll < 0.84:
+            stock.append({'kind': 'mana', 'name': '法力药水', 'desc': '恢复 60% 最大法力',
+                          'price': 10 + depth * 2})
+        else:
             ename, stat, val, price = rng.choice(ELIXIRS)
             label = ELIXIR_STAT_LABELS[stat]
             stock.append({'kind': 'elixir', 'name': ename, 'desc': f'永久 {label} +{val}',
                           'price': price + depth * 2, 'stat': stat, 'value': val})
-            ok = True
-        elif choice == 'weapon':
-            ok = add_weapon()
-        elif choice == 'skill':
-            ok = add_skill()
-        else:
-            stock.append({'kind': 'potion', 'name': '治疗药水', 'desc': '恢复 50% 最大生命', 'price': 12 + depth * 2})
-            ok = True
-        if not ok and rng.random() < 0.5:
-            stock.append({'kind': 'mana', 'name': '法力药水', 'desc': '恢复 60% 最大法力', 'price': 10 + depth * 2})
-    return stock
+    return stock[:n]
 
 
 def purchase_block_reason(player, item):
     """返回不能购买该商品的原因; 可以购买时返回 None。"""
     if item.get('sold'):
         return '这件商品已经售出了。'
-    if item['kind'] == 'skill' and item['sid'] in player.skills:
-        return '你已经学会了这个技能。'
     if player.gold < item['price']:
         return f'金币不足! {item["name"]} 需要 {item["price"]} 金币。'
-    if item['kind'] == 'skill' and (len(player.skills) >= MAX_SKILLS
-                                    or player.bought_skills >= SHOP_SKILL_SLOTS):
-        return '技能栏已满 (转职技能 3 个 + 商店技能 2 个)。'
+    kind = item['kind']
+    if kind == 'equipment' and item['item']['name'] in equip_sys.owned_names(player):
+        return '你已经拥有同名装备了 (装备唯一)。'
+    if kind == 'skill':
+        if item['sid'] in player.skills:
+            return '你已经学会了这个技能。'
+        if len(player.skills) >= MAX_SKILLS:
+            return f'技能栏已满 (最多 {MAX_SKILLS} 个技能)。'
+    if kind == 'skill_upgrade':
+        if item['sid'] not in player.skills:
+            return '你还未学会这个技能。'
+        if progression.skill_level(player, item['sid']) >= progression.max_skill_level(item['sid']):
+            return '该技能已经满级。'
     return None
 
 
 def buy(player, item):
-    """扣除金币并应用商品效果, 标记为已售出。"""
+    """扣除金币并应用商品效果, 标记已售出; 返回提示文本。"""
     player.gold -= item['price']
     kind = item['kind']
+    msg = f'你购买了 {item["name"]}!'
     if kind == 'potion':
         player.potions += 1
     elif kind == 'mana':
         player.mana_potions += 1
-    elif kind == 'weapon':
-        for mk, mv in item['mods'].items():
-            player.mods[mk] = player.mods.get(mk, 0) + mv
-        player.hp = min(player.hp, player.max_hp)
-        player.mp = min(player.mp, player.max_mp)
+    elif kind == 'equipment':
+        old = equip_sys.equip_item(player, item['item'])
+        msg = f'装备了 {item["name"]}!'
+        if old is not None:
+            msg += f' (替换了 {equip_sys.full_name(old)})'
     elif kind == 'elixir':
         setattr(player, item['stat'], getattr(player, item['stat']) + item['value'])
         if item['stat'] == 'base_max_hp':
@@ -107,6 +171,36 @@ def buy(player, item):
         elif item['stat'] == 'base_max_mp':
             player.mp += item['value']
     elif kind == 'skill':
-        player.bought_skills += 1
-        learn_skill(player, item['sid'])
+        result, sk = progression.learn_skill(player, item['sid'])
+        if result == 'learned':
+            msg = f'学会了技能【{sk["name"]}】!'
+        else:
+            msg = f'【{sk["name"]}】升到 Lv.{progression.skill_level(player, item["sid"])}!'
+    elif kind == 'skill_upgrade':
+        progression.upgrade_skill(player, item['sid'])
+        sk = SKILLS[item['sid']]
+        lvl = progression.skill_level(player, item['sid'])
+        msg = f'【{sk["name"]}】升到 Lv.{lvl}/{progression.max_skill_level(item["sid"])}!'
     item['sold'] = True
+    return msg
+
+
+def forge_options(player):
+    """可铸造升级的已穿戴装备列表。"""
+    return equip_sys.forgeable_items(player)
+
+
+def forge_cost(item, depth):
+    return equip_sys.forge_cost(item, depth)
+
+
+def forge(player, item, depth):
+    """在商店铸造升级装备; 返回 (成功?, 提示文本)。"""
+    if not equip_sys.can_forge(item):
+        return False, '这件装备无法继续铸造升级。'
+    cost = forge_cost(item, depth)
+    if player.gold < cost:
+        return False, f'金币不足! 铸造升级需要 {cost} 金币。'
+    player.gold -= cost
+    equip_sys.apply_forge(player, item)
+    return True, f'{equip_sys.full_name(item)} 铸造成功! (花费 {cost} 金币)'

@@ -1,19 +1,29 @@
 # -*- coding: utf-8 -*-
 """地牢关卡生成。
 
-生成过程只依赖 (rng, depth), 返回 Level 数据对象,
+生成过程只依赖 (rng, depth, owned_names), 返回 Level 数据对象,
 不依赖 Game 状态, 便于单元测试以及后续扩展新的关卡主题。
+
+内容:
+    - 每层: 地形 + 出生点 + 楼梯/Boss + 商人 + 怪物 + 物品
+    - 怪物难度随层数指数成长 (GROWTH_*), 并随机带等阶 (精英/头领)
+    - 每 3 层 (3/6/9) 出现道中 boss (领主级)
+    - 3 层以上地图概率出现隐藏 boss (领主级)
+    - 第 10 层为最终 boss 魔王
 """
 
 from dataclasses import dataclass, field
 
 from ..config import MAP_W, MAP_H, MAX_DEPTH, WALL, FLOOR, STAIRS
-from ..data.monsters import BOSS_TEMPLATE, DEPTH_SCALE, pick_template
+from ..data.monsters import (FINAL_BOSS, GRADES, GROWTH_ATK, GROWTH_GOLD, GROWTH_HP, GROWTH_XP,
+                             HIDDEN_BOSS, HIDDEN_BOSS_CHANCE, MID_BOSSES, MONSTER_SKILLS,
+                             TEMPLATE_BY_NAME, grade_chances, pick_template)
+from ..systems import equipment as equip_sys
 from .entities import Item, Monster
 from .geometry import Room
 
-ITEM_KINDS = ('potion', 'mana', 'gold', 'sword', 'armor')
-ITEM_WEIGHTS = (35, 15, 25, 13, 12)
+ITEM_KINDS = ('potion', 'mana', 'gold', 'equip')
+ITEM_WEIGHTS = (32, 12, 26, 30)
 MIN_MONSTER_START_DIST = 7
 PLACEMENT_ATTEMPTS = 800
 
@@ -29,10 +39,12 @@ class Level:
     monsters: list = field(default_factory=list)
     items: list = field(default_factory=list)
     is_final: bool = False
+    mid_boss: Monster = None
+    hidden_boss: Monster = None
 
 
-def generate_level(rng, depth):
-    """生成一层完整的地牢: 地形 + 出生点 + 楼梯/Boss + 商人 + 怪物 + 物品。"""
+def generate_level(rng, depth, owned_names=()):
+    """生成一层完整的地牢。"""
     grid, rooms = _generate_rooms(rng)
     start = rooms[0].center()
     sx, sy = start
@@ -41,11 +53,11 @@ def generate_level(rng, depth):
     is_final = depth >= MAX_DEPTH
     level = Level(depth=depth, grid=grid, rooms=rooms, start=start, is_final=is_final)
 
-    # 楼梯 / Boss 位于离出生点最远的房间
+    # 楼梯 / 最终 Boss 位于离出生点最远的房间
     stair_room = max(rooms[1:], key=lambda r: abs(r.center()[0] - sx) + abs(r.center()[1] - sy))
     stx, sty = stair_room.center()
     if is_final:
-        level.monsters.append(make_monster(rng, BOSS_TEMPLATE, depth, stx, sty, boss=True))
+        level.monsters.append(make_boss(rng, FINAL_BOSS, depth, stx, sty, 'final_boss'))
     else:
         grid[sty][stx] = STAIRS
         level.stairs = (stx, sty)
@@ -56,8 +68,24 @@ def generate_level(rng, depth):
     level.merchant = _room_free_tile(rng.choice(cand_rooms), blocked)
     blocked.add(level.merchant)
 
-    # 怪物
-    count = 8 if is_final else min(14, 3 + depth)
+    # 道中 boss (每 3 层)
+    if depth in MID_BOSSES:
+        mx, my = _room_free_tile(stair_room, blocked)
+        level.mid_boss = make_boss(rng, MID_BOSSES[depth], depth, mx, my, 'midboss')
+        level.monsters.append(level.mid_boss)
+        blocked.add((mx, my))
+
+    # 隐藏 boss (3 层以上概率出现)
+    if 4 <= depth < MAX_DEPTH and rng.random() < HIDDEN_BOSS_CHANCE:
+        hidden_rooms = [r for r in rooms if r is not rooms[0] and r is not stair_room] or [stair_room]
+        hx, hy = _room_free_tile(rng.choice(hidden_rooms), blocked)
+        level.hidden_boss = make_boss(rng, HIDDEN_BOSS, depth, hx, hy, 'hidden_boss')
+        level.monsters.append(level.hidden_boss)
+        blocked.add((hx, hy))
+
+    # 普通怪物 (按层数随机等阶); 地图较大, 数量随层数增长
+    count = 8 if is_final else min(13, 3 + depth + depth // 4)
+    elite_p, head_p = grade_chances(depth)
     placed, attempts = 0, 0
     while placed < count and attempts < PLACEMENT_ATTEMPTS:
         attempts += 1
@@ -67,11 +95,19 @@ def generate_level(rng, depth):
             continue
         if abs(x - sx) + abs(y - sy) < MIN_MONSTER_START_DIST:
             continue
-        level.monsters.append(make_monster(rng, pick_template(rng, depth), depth, x, y))
+        r = rng.random()
+        if r < head_p:
+            grade = 'head'
+        elif r < head_p + elite_p:
+            grade = 'elite'
+        else:
+            grade = 'normal'
+        level.monsters.append(make_monster(rng, pick_template(rng, depth), depth, x, y, grade))
         blocked.add((x, y))
         placed += 1
 
-    # 地面物品
+    # 地面物品 (含装备掉落)
+    owned = set(owned_names)
     attempts = 0
     for _ in range(rng.randint(3, 5)):
         kind = rng.choices(ITEM_KINDS, weights=ITEM_WEIGHTS)[0]
@@ -81,6 +117,15 @@ def generate_level(rng, depth):
             y = rng.randint(1, MAP_H - 2)
             if grid[y][x] == WALL or (x, y) in blocked:
                 continue
+            if kind == 'equip':
+                item = equip_sys.generate_equipment(rng, depth, exclude_names=owned)
+                if item is None:
+                    kind = 'gold'
+                else:
+                    owned.add(item['name'])
+                    blocked.add((x, y))
+                    level.items.append(Item(x, y, 'equip', 0, payload=item))
+                    break
             blocked.add((x, y))
             level.items.append(Item(x, y, kind, item_value(rng, kind, depth)))
             break
@@ -88,23 +133,87 @@ def generate_level(rng, depth):
     return level
 
 
-def make_monster(rng, tpl, depth, x, y, boss=False):
-    """按深度缩放模板属性并创建怪物实体。"""
-    name, sym, color, hp, atk, df, xp, min_depth = tpl
-    scale = 1 + DEPTH_SCALE * max(0, depth - min_depth)
-    hp = int(hp * scale)
-    atk = int(atk * scale)
-    gold = 240 if boss else xp + rng.randint(0, 4)
-    return Monster(x, y, name, sym, color, hp, hp, atk, df, xp, gold=gold, is_boss=boss)
+def make_monster(rng, tpl, depth, x, y, grade='normal'):
+    """按深度指数缩放模板属性, 应用等阶倍率与怪物技能。"""
+    name, sym, color, hp, atk, df, xp, min_depth, species_skill, race_skill, drop_skill = tpl
+    over = max(0, depth - min_depth)
+    hp = int(hp * (GROWTH_HP ** over))
+    atk = int(atk * (GROWTH_ATK ** over))
+    xp_val = int(xp * (GROWTH_XP ** over))
+    gold = int((xp_val * 1.1 + rng.randint(0, 5)) * (GROWTH_GOLD ** over))
+
+    g = GRADES[grade]
+    hp = max(1, int(hp * g['hp']))
+    atk = max(1, int(atk * g['atk']))
+    df += g['df']
+    xp_val = max(1, int(xp_val * g['xp']))
+    gold = max(1, int(gold * g['gold']))
+
+    m = Monster(x, y, g['name'] + name, sym, color, hp, hp, atk, df, xp_val, gold=gold,
+                grade=grade, base_name=name, species_skill=species_skill,
+                race_skill=race_skill, drop_skill=drop_skill)
+    _apply_monster_skills(m, (species_skill, race_skill))
+    return m
+
+
+def make_boss(rng, spec, depth, x, y, kind):
+    """根据 Boss 配置创建领主级 Boss (属性按其基准层指数缩放)。"""
+    over = max(0, depth - spec.get('base_depth', depth))
+    hp = int(spec['hp'] * (GROWTH_HP ** over))
+    atk = int(spec['atk'] * (GROWTH_ATK ** over))
+    xp = int(spec['xp'] * (GROWTH_XP ** over))
+    gold = int(spec['gold'] * (GROWTH_GOLD ** over))
+
+    m = Monster(x, y, spec['name'], spec['sym'], spec['color'], hp, hp, atk, spec['df'], xp,
+                gold=gold, grade='lord', kind=kind, base_name=spec['name'],
+                is_boss=(kind == 'final_boss'), drop_skill=spec.get('drop_skill', ''))
+    m.desc = spec.get('desc', '')
+    passive = spec.get('passive', {})
+    m.dodge += passive.get('dodge', 0)
+    m.crit += passive.get('crit', 0)
+    m.lifesteal += passive.get('lifesteal', 0)
+    m.regen += passive.get('regen', 0)
+    m.dmg_reduce += passive.get('dmg_reduce', 0)
+    m.df += passive.get('df', 0)
+    if passive.get('atk_pct'):
+        m.atk = int(m.atk * (1 + passive['atk_pct'] / 100))
+    for aid in spec.get('abilities', ()):
+        ab = MONSTER_SKILLS.get(aid)
+        if ab and ab['type'] == 'active':
+            m.abilities.append({'id': aid, **ab})
+    enr = spec.get('enrage')
+    if enr:
+        m.enrage_pct, m.enrage_atk_pct = enr
+    m.summons = [dict(s, done=False) for s in spec.get('summons', ())]
+    return m
+
+
+def spawn_summon(rng, template_name, depth, x, y):
+    """Boss 召唤的小怪 (普通等阶)。"""
+    return make_monster(rng, TEMPLATE_BY_NAME[template_name], depth, x, y, 'normal')
+
+
+def _apply_monster_skills(m, skill_ids):
+    for sid in skill_ids:
+        sk = MONSTER_SKILLS.get(sid)
+        if not sk:
+            continue
+        if sk['type'] == 'passive':
+            m.dodge += sk.get('dodge', 0)
+            m.crit += sk.get('crit', 0)
+            m.lifesteal += sk.get('lifesteal', 0)
+            m.regen += sk.get('regen', 0)
+            m.dmg_reduce += sk.get('dmg_reduce', 0)
+            m.df += sk.get('df', 0)
+            if sk.get('atk_pct'):
+                m.atk = int(m.atk * (1 + sk['atk_pct'] / 100))
+        else:
+            m.abilities.append({'id': sid, **sk})
 
 
 def item_value(rng, kind, depth):
     if kind == 'gold':
-        return rng.randint(6, 12) + depth * 5
-    if kind == 'sword':
-        return rng.randint(1, 2) + depth // 3
-    if kind == 'armor':
-        return 1
+        return int((rng.randint(8, 14) + depth * 4) * (1.15 ** (depth - 1)))
     return 0
 
 
@@ -112,12 +221,12 @@ def _generate_rooms(rng):
     while True:
         grid = [[WALL] * MAP_W for _ in range(MAP_H)]
         rooms = []
-        target = rng.randint(5, 7)
-        for _ in range(400):
+        target = rng.randint(8, 11)
+        for _ in range(800):
             if len(rooms) >= target:
                 break
-            w = rng.randint(5, 10)
-            h = rng.randint(3, 5)
+            w = rng.randint(6, 12)
+            h = rng.randint(3, 6)
             x = rng.randint(1, MAP_W - w - 2)
             y = rng.randint(1, MAP_H - h - 2)
             room = Room(x, y, w, h)
@@ -143,11 +252,13 @@ def _carve_corridor(grid, start, end):
 
 
 def _room_free_tile(room, blocked):
+    """房间内离中心最近的空闲格。"""
     cx, cy = room.center()
     if (cx, cy) not in blocked:
         return cx, cy
-    for yy in range(room.y, room.y + room.h):
-        for xx in range(room.x, room.x + room.w):
-            if (xx, yy) not in blocked:
-                return xx, yy
-    return cx, cy
+    tiles = [(xx, yy) for yy in range(room.y, room.y + room.h)
+             for xx in range(room.x, room.x + room.w) if (xx, yy) not in blocked]
+    if not tiles:
+        return cx, cy
+    tiles.sort(key=lambda p: (abs(p[0] - cx) + abs(p[1] - cy), p[1], p[0]))
+    return tiles[0]
