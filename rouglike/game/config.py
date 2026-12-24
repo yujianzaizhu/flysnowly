@@ -6,19 +6,28 @@ FOV_RADIUS = 8
 MAX_DEPTH = 10
 MAX_SKILLS = 6
 WALL, FLOOR, STAIRS = '#', '.', '>'
+HAZARD = '~'                # 危险地面 (酸液): 踩到会受伤
+HAZARD_DMG_PCT = 6          # 踩到酸液损失最大生命的百分比
 LOG_LINES = 3
 
 PROMOTION_LEVELS = (5, 10, 15)
 SKILL_REROLL_BASE = 15
 SHOP_REFRESH_BASE = 12
 
-# 技能分类等级上限: 通用 / 专属 / 隐藏 / 种族
-MAX_SKILL_LEVELS = {'generic': 3, 'class': 5, 'hidden': 10, 'race': 5}
+# 技能分类等级上限: 通用 / 专属 / 隐藏 / 种族 / 职业本命被动
+MAX_SKILL_LEVELS = {'generic': 3, 'class': 5, 'hidden': 10, 'race': 5, 'heart': 5}
 SKILL_LEVEL_GROWTH = 0.15   # 技能每升 1 级, 数值效果 +15%
-SKILL_CAT_LABELS = {'generic': '通用', 'class': '专属', 'hidden': '隐藏', 'race': '种族'}
+SKILL_CAT_LABELS = {'generic': '通用', 'class': '专属', 'hidden': '隐藏', 'race': '种族', 'heart': '职业'}
 
 HIDDEN_SKILL_LEVEL = 10     # 10 级后解锁隐藏技能与商店技能升级
 BESTIARY_PAGE_SIZE = 6      # 怪物图鉴每页显示条数 (每条 3 行)
+
+BAG_CAPACITY = 10           # 背包格数: 每种药水占 1 格, 一格最多堆 10 个
+POTION_STACK = 10
+HEART_LEVEL_STEP = 5        # 每 5 级自动升 1 级职业本命被动
+
+AUTHOR_SIGNATURE = 'Flysnowly · Copilot SDK'   # 通关画面固定作者署名
+LEADERBOARD_SIZE = 5                           # 通关积分排行榜显示条数
 
 
 def exp_for_level(lvl):

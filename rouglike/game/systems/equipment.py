@@ -2,9 +2,9 @@
 """装备系统: 随机生成、穿戴/替换、铸造升级、价格与展示。"""
 
 from ..data.equipment import (AFFIX_POOL, EQUIP_NAMES, FORGE_BASE_COST, FORGE_LEVEL_BONUS,
-                              QUALITIES, QUALITY_INFO, SLOTS, SLOT_LABELS, SLOT_MAIN_STATS,
-                              TIERS, TIER_WEIGHTS)
-from ..data.skills import describe_mods
+                              QUALITIES, QUALITY_INFO, SETS, SET_BY_NAME, SET_PIECE_CHANCE, SLOTS,
+                              SLOT_LABELS, SLOT_MAIN_STATS, TIERS, TIER_WEIGHTS)
+from ..data.skills import MOD_LABELS, PCT_MODS, describe_mods
 
 # 用于价值评估的权重 (Bot 与界面展示用)
 _SCORE_WEIGHTS = {
@@ -36,10 +36,19 @@ def _pick_quality(rng, tier):
 
 
 def generate_equipment(rng, depth, tier=None, slot=None, exclude_names=()):
-    """按深度生成一件随机装备; 所有可选名称都被占用时返回 None。"""
+    """按深度生成一件随机装备; 所有可选名称都被占用时返回 None。
+
+    小概率生成套装部件 (名字属于某个套装, 穿戴 2/4/5 件触发套装效果)。
+    """
     exclude = set(exclude_names)
     t = tier or _pick_tier(rng, depth)
     slots = [slot] if slot else [s[0] for s in SLOTS]
+    if rng.random() < SET_PIECE_CHANCE:
+        set_cands = [(sid, sl, name) for sid, s in SETS.items()
+                     for sl, name in s['pieces'].items() if sl in slots and name not in exclude]
+        if set_cands:
+            sid, sl, name = rng.choice(set_cands)
+            return _build(rng, t, sl, name, set_id=sid)
     cands = [(s, n) for s in slots for n in EQUIP_NAMES[t][s] if n not in exclude]
     if not cands:
         for tt in TIERS:
@@ -50,10 +59,10 @@ def generate_equipment(rng, depth, tier=None, slot=None, exclude_names=()):
     if not cands:
         return None
     s, name = rng.choice(cands)
-    return _build(rng, t, s, name)
+    return _build(rng, t, s, name, set_id=SET_BY_NAME.get(name))
 
 
-def _build(rng, tier, slot, name):
+def _build(rng, tier, slot, name, set_id=None):
     t = TIERS[tier]
     quality = _pick_quality(rng, tier)
     mult = t['power'] * QUALITY_INFO[quality]['mult']
@@ -72,6 +81,8 @@ def _build(rng, tier, slot, name):
         'kind': 'equipment', 'name': name, 'slot': slot, 'tier': tier, 'quality': quality,
         'level': 0, 'max_level': t['max_level'], 'base_mods': base_mods, 'mods': {},
     }
+    if set_id:
+        item['set'] = set_id
     recalc(item)
     return item
 
@@ -82,6 +93,11 @@ def price_of(item, depth):
     q = QUALITY_INFO[item['quality']]
     base = t['price'] * q['price_mult'] * (1 + FORGE_LEVEL_BONUS * item['level'])
     return int(base) + depth * 6
+
+
+def sell_value(item):
+    """装备回收价: 装备价值的一半 (不含层数加价)。"""
+    return max(1, price_of(item, 0) // 2)
 
 
 def full_name(item):
@@ -101,7 +117,104 @@ def item_score(item):
 
 
 def owned_names(player):
-    return {it['name'] for it in player.equipment.values()}
+    """玩家已拥有的装备名 (含背包中的装备, 同名唯一)。"""
+    names = {it['name'] for it in player.equipment.values()}
+    names |= {it['name'] for it in player.bag_items}
+    return names
+
+
+# ---------------- 套装 ----------------
+
+def set_of(item):
+    """装备所属套装 id (非套装部件返回 None)。"""
+    if not item:
+        return None
+    return item.get('set') or SET_BY_NAME.get(item.get('name', ''))
+
+
+def _merge_mods(dst, src):
+    for k, v in src.items():
+        dst[k] = dst.get(k, 0) + v
+
+
+def compute_set_mods(player):
+    """按当前已穿戴装备计算套装加成: 返回 (加成 mods, {套装 id: 件数})。"""
+    counts = {}
+    for item in player.equipment.values():
+        sid = set_of(item)
+        if sid:
+            counts[sid] = counts.get(sid, 0) + 1
+    mods = {}
+    for sid, n in counts.items():
+        s = SETS.get(sid)
+        if not s:
+            continue
+        if n >= 2:
+            _merge_mods(mods, s['bonus2'])
+        if n >= 4:
+            _merge_mods(mods, s['bonus4'])
+        if n >= 5:
+            _merge_mods(mods, s['bonus5'])
+    return mods, counts
+
+
+def refresh_set_bonus(player):
+    """装备变动后刷新套装加成 (差值写回 player.mods)。"""
+    new_mods, counts = compute_set_mods(player)
+    old = player.set_mods
+    for k in set(old) | set(new_mods):
+        player.mods[k] = player.mods.get(k, 0) - old.get(k, 0) + new_mods.get(k, 0)
+    player.set_mods = new_mods
+    player.set_counts = counts
+    player.hp = min(player.hp, player.max_hp)
+    player.mp = min(player.mp, player.max_mp)
+
+
+def set_summary_lines(player):
+    """角色面板中的套装进度与加成说明: 返回 [(文本, 颜色), ...]。"""
+    out = []
+    for sid, n in sorted(player.set_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        s = SETS.get(sid)
+        if not s:
+            continue
+        active = []
+        if n >= 2:
+            active.append('2件 ' + describe_mods(s['bonus2']))
+        if n >= 4:
+            active.append('4件 ' + describe_mods(s['bonus4']))
+        if n >= 5:
+            active.append('5件 ' + s['effect5'])
+        if active:
+            text = f'{s["name"]}套 {n}/5: ' + '; '.join(active)
+        else:
+            text = f'{s["name"]}套 {n}/5 (凑齐 2 件: {describe_mods(s["bonus2"])})'
+        out.append((text, s['color']))
+    return out
+
+
+def compare_mods(new_item, old_item):
+    """新装备相对当前装备的属性差值 (仅非 0 项)。"""
+    new_mods = (new_item or {}).get('mods', {})
+    old_mods = (old_item or {}).get('mods', {})
+    diff = {}
+    for k in list(new_mods) + [k for k in old_mods if k not in new_mods]:
+        d = new_mods.get(k, 0) - old_mods.get(k, 0)
+        if d:
+            diff[k] = d
+    return diff
+
+
+def compare_text(new_item, old_item):
+    """新装备相对当前装备的对比文本 (攻击 +4, 防御 -2 ...)。"""
+    diff = compare_mods(new_item, old_item)
+    if not diff:
+        return '属性无变化'
+    parts = []
+    for k, d in diff.items():
+        label = MOD_LABELS.get(k, k)
+        sign = '+' if d > 0 else '-'
+        parts.append(f'{label} {sign}{abs(d)}%' if k in PCT_MODS else f'{label} {sign}{abs(d)}')
+    return ', '.join(parts)
 
 
 def _add_mods(player, mods, sign=1):
@@ -119,6 +232,7 @@ def equip_item(player, item):
         player.mp = min(player.mp, player.max_mp)
     player.equipment[slot] = item
     _add_mods(player, item['mods'], +1)
+    refresh_set_bonus(player)
     return old
 
 

@@ -154,6 +154,26 @@ class DungeonTest(unittest.TestCase):
                     self.assertEqual(it.payload['kind'], 'equipment')
         self.assertTrue(seen_equip)
 
+    def test_monster_density_grows_with_depth(self):
+        from game.core.dungeon import MONSTER_MAX, monster_count
+        counts = [monster_count(d) for d in range(1, MAX_DEPTH)]
+        self.assertEqual(counts, sorted(counts))
+        self.assertLess(counts[0], counts[-1])
+        self.assertEqual(max(counts), MONSTER_MAX)
+        # 普通层的实际怪物数量不低于设定值 (含 Boss 只会更多)
+        for depth in (1, 5, 9):
+            level = generate_level(random.Random(depth), depth)
+            normal = [m for m in level.monsters if m.grade in ('normal', 'elite', 'head')]
+            self.assertGreaterEqual(len(normal), monster_count(depth))
+
+    def test_grade_chances_scale_with_depth(self):
+        elite3, head3 = grade_chances(3)
+        elite6, head6 = grade_chances(6)
+        self.assertGreater(elite6, elite3)
+        self.assertGreater(head6, head3)
+        self.assertLessEqual(elite6, 0.35)
+        self.assertLessEqual(head6, 0.12)
+
 
 if __name__ == '__main__':
     unittest.main()

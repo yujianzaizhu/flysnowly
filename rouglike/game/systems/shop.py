@@ -8,9 +8,11 @@
     - 其余商品为装备 (等阶与价格随层数提升) 以及药水 / 属性药剂
     - 商店额外提供"铸造升级"选项 (u): 史诗最多 +1, 传说最多 +3, 神器最多 +5
     - 刷新商品 (r) 花金币重新生成整批库存
+    - 购买装备替换下旧装备时, 旧装备按其价值的一半折算金币返还
+    - 药水受背包限制: 每种药水占 1 格, 每格最多 POTION_STACK (10) 个
 """
 
-from ..config import HIDDEN_SKILL_LEVEL, MAX_SKILLS, SHOP_REFRESH_BASE
+from ..config import BAG_CAPACITY, HIDDEN_SKILL_LEVEL, MAX_SKILLS, POTION_STACK, SHOP_REFRESH_BASE
 from ..data.shop import ELIXIRS, ELIXIR_STAT_LABELS
 from ..data.skills import SKILLS
 from . import equipment as equip_sys
@@ -43,7 +45,7 @@ def skill_upgrade_cost(sid, level, depth):
 
 
 def _add_skill_item(stock, player, depth, rng, cat):
-    if len(player.skills) >= MAX_SKILLS:
+    if progression.skill_slots_used(player) >= MAX_SKILLS:
         return False
     if cat == 'hidden':
         if player.lvl < HIDDEN_SKILL_LEVEL or not player.cls:
@@ -64,7 +66,8 @@ def _add_skill_item(stock, player, depth, rng, cat):
 
 def _add_upgrade_item(stock, player, depth, rng):
     cands = [sid for sid in player.skills
-             if progression.skill_level(player, sid) < progression.max_skill_level(sid)]
+             if SKILLS[sid].get('cat') != 'heart'
+             and progression.skill_level(player, sid) < progression.max_skill_level(sid)]
     if not cands:
         return False
     sid = rng.choice(cands)
@@ -137,14 +140,23 @@ def purchase_block_reason(player, item):
     kind = item['kind']
     if kind == 'equipment' and item['item']['name'] in equip_sys.owned_names(player):
         return '你已经拥有同名装备了 (装备唯一)。'
+    if kind in ('potion', 'mana'):
+        stack = 'potion' if kind == 'potion' else 'mana'
+        cur = player.bag_count(stack)
+        if cur == 0 and player.bag_slots_used() >= BAG_CAPACITY:
+            return '背包已满 (最多 10 格), 无法放入新的药水。'
+        if cur >= POTION_STACK:
+            return f'{item["name"]} 已达上限 (每种药水占 1 格, 每格最多 {POTION_STACK} 个)。'
     if kind == 'skill':
         if item['sid'] in player.skills:
             return '你已经学会了这个技能。'
-        if len(player.skills) >= MAX_SKILLS:
+        if progression.skill_slots_used(player) >= MAX_SKILLS:
             return f'技能栏已满 (最多 {MAX_SKILLS} 个技能)。'
     if kind == 'skill_upgrade':
         if item['sid'] not in player.skills:
             return '你还未学会这个技能。'
+        if SKILLS[item['sid']].get('cat') == 'heart':
+            return '职业技能会随等级自动升级, 无需购买。'
         if progression.skill_level(player, item['sid']) >= progression.max_skill_level(item['sid']):
             return '该技能已经满级。'
     return None
@@ -156,14 +168,16 @@ def buy(player, item):
     kind = item['kind']
     msg = f'你购买了 {item["name"]}!'
     if kind == 'potion':
-        player.potions += 1
+        player.bag_add('potion', 1)
     elif kind == 'mana':
-        player.mana_potions += 1
+        player.bag_add('mana', 1)
     elif kind == 'equipment':
         old = equip_sys.equip_item(player, item['item'])
         msg = f'装备了 {item["name"]}!'
         if old is not None:
-            msg += f' (替换了 {equip_sys.full_name(old)})'
+            refund = equip_sys.sell_value(old)
+            player.gold += refund
+            msg += f' (换下的 {equip_sys.full_name(old)} 卖出, 回收 {refund} 金币)'
     elif kind == 'elixir':
         setattr(player, item['stat'], getattr(player, item['stat']) + item['value'])
         if item['stat'] == 'base_max_hp':

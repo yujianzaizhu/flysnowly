@@ -43,3 +43,20 @@ CLASSES = {
     'shadow_dancer': {'name': '影舞者', 'color': 'bright_magenta', 'desc': '于暗影中起舞的死神',
                       'skills': ['thousand_cuts', 'assassinate', 'phantom', 'night_lord'], 'next': []},
 }
+
+
+def _build_lineage():
+    """由转职链路推导每个职业所属的基础系别 (warrior / mage / ranger)。"""
+    lineage = {}
+
+    def mark(cid, root):
+        lineage[cid] = root
+        for nxt in CLASSES[cid].get('next', ()):
+            mark(nxt, root)
+
+    for root in BASE_CLASSES:
+        mark(root, root)
+    return lineage
+
+
+CLASS_LINEAGE = _build_lineage()

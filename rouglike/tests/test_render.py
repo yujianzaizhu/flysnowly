@@ -5,7 +5,7 @@ import random
 import unittest
 
 from game import Game
-from game.config import FLOOR, MAP_H, MAP_W, exp_for_level
+from game.config import FLOOR, MAP_H, MAP_W, WALL, exp_for_level
 from game.core.entities import Item
 from game.ui import render, terminal
 from game.ui.text import display_width, strip_ansi
@@ -177,6 +177,60 @@ class UiDetailTest(unittest.TestCase):
             if line.startswith('|') or line.startswith('+'):
                 self.assertEqual(display_width(line), MAP_W + 2, repr(line))
 
+    def test_merchant_symbol_stays_lit_once_seen(self):
+        g = Game(seed=6)
+        mx, my = g.merchant
+        terminal._COLOR = False
+        g.explored.add((mx, my))
+        g.visible = set()
+        g.merchant_seen = False
+        rows = [strip_ansi(r) for r in render._build_map_lines(g)]
+        self.assertEqual(rows[my + 1][mx + 1], '.')
+
+        # 走到商人旁边 → 商人进入视野并被记住
+        spot = None
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, ny = mx + dx, my + dy
+            if g.grid[ny][nx] != WALL:
+                spot = (nx, ny)
+                break
+        self.assertIsNotNone(spot)
+        g.player.x, g.player.y = spot
+        g.update_fov()
+        self.assertTrue(g.merchant_seen)
+
+        # 离开视野 (玩家挪远, 商人不在可见集合内) 后依然常亮显示
+        g.player.x, g.player.y = g.monsters[0].x, g.monsters[0].y
+        g.visible = set()
+        rows = [strip_ansi(r) for r in render._build_map_lines(g)]
+        self.assertEqual(rows[my + 1][mx + 1], '&')
+
+    def test_stairs_stay_lit_after_explored(self):
+        from game.config import STAIRS
+        g = Game(seed=1)
+        stairs = next((x, y) for y in range(MAP_H) for x in range(MAP_W) if g.grid[y][x] == STAIRS)
+        g.explored.add(stairs)
+        g.visible = set()
+        terminal._COLOR = True
+        rows = render._build_map_lines(g)
+        row = rows[stairs[1] + 1]
+        self.assertIn('\x1b[1;93m>', row)       # bright_yellow 常亮
+        terminal._COLOR = False
+        rows = render._build_map_lines(g)
+        self.assertEqual(strip_ansi(rows[stairs[1] + 1])[stairs[0] + 1], '>')
+
+    def test_character_panel_shows_bag_slots(self):
+        g = Game(seed=6)
+        p = g.player
+        p.potions = 3
+        p.mana_potions = 2
+        terminal._COLOR = False
+        g.step('c')
+        frame = render.render_screen(g)
+        self.assertIn('背包 2/10', frame)
+        self.assertIn('治疗药水 3/10', frame)
+        self.assertIn('法力药水 2/10', frame)
+
 
 class PickupTest(unittest.TestCase):
     def test_pickup_all_item_kinds(self):
@@ -258,10 +312,17 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(g.overlay['type'], 'character')
         frame = render.render_screen(g)
         self.assertIn('人物属性', frame)
-        self.assertIn('铁剑', frame)
-        self.assertIn('武器', frame)
         self.assertIn('坚韧', frame)
+        self.assertIn('最大生命 +16%', frame)      # 技能说明按当前等级显示
         self._assert_border(frame)
+        # 装备从第 2 页开始显示
+        self.assertNotIn('铁剑', frame)
+        g.step('d')
+        self.assertEqual(g.overlay['page'], 1)
+        frame2 = render.render_screen(g)
+        self.assertIn('铁剑', frame2)
+        self.assertIn('武器', frame2)
+        self._assert_border(frame2)
         g.step('c')
         self.assertIsNone(g.overlay)
         self.assertEqual(g.status, 'running')
@@ -276,7 +337,7 @@ class PanelTest(unittest.TestCase):
         g.step('q')
         self.assertIsNone(g.overlay)
 
-        # 记录 > BESTIARY_PAGE_SIZE 个种族, 验证翻页
+        # 记录 BESTIARY_PAGE_SIZE + 1 个种族, 验证翻页
         from game.config import BESTIARY_PAGE_SIZE
         from game.core.dungeon import make_monster
         from game.data.monsters import MONSTER_TEMPLATES
@@ -288,12 +349,17 @@ class PanelTest(unittest.TestCase):
         frame1 = render.render_screen(g)
         first_name = MONSTER_TEMPLATES[0][0]
         self.assertIn(first_name, frame1)
-        g.step('d')
-        self.assertEqual(g.overlay['page'], 1)
-        frame2 = render.render_screen(g)
-        self._assert_border(frame2)
-        self.assertIn(MONSTER_TEMPLATES[BESTIARY_PAGE_SIZE][0], frame2)
-        g.step('a')
+        self.assertGreater(g.overlay['pages'], 1)
+        seen = frame1
+        pages = g.overlay['pages']
+        for _ in range(pages - 1):
+            g.step('d')
+            frame = render.render_screen(g)
+            self._assert_border(frame)
+            seen += frame
+        self.assertIn(MONSTER_TEMPLATES[BESTIARY_PAGE_SIZE][0], seen)
+        self.assertEqual(g.overlay['page'], pages - 1)
+        g.step('d')                       # 翻页循环回到第 1 页
         self.assertEqual(g.overlay['page'], 0)
         g.step('q')
         self.assertIsNone(g.overlay)

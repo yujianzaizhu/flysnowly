@@ -8,21 +8,23 @@ Game 只负责维护状态并把规则组合起来:
     - 成长与转职/技能等级: systems.progression
     - 技能目标选择与缩放: systems.skills
     - 商店/铸造: systems.shop
+    - 通关积分/排行榜: systems.leaderboard (由 app 在通关时调用)
     - 界面渲染: ui.render (通过 build_screen 委托)
 """
 
 import random
 from collections import deque
 
-from .config import (FOV_RADIUS, LOG_LINES, MAP_H, MAP_W, MAX_SKILLS,
-                     SKILL_CAT_LABELS, STAIRS, WALL, exp_for_level)
+from .config import (FLOOR, FOV_RADIUS, HAZARD, HAZARD_DMG_PCT, LOG_LINES, MAP_H, MAP_W,
+                     MAX_SKILLS, POTION_STACK, SKILL_CAT_LABELS, STAIRS, WALL, exp_for_level)
 from .core import dungeon
 from .core.dungeon import generate_level
 from .core.entities import Item, Player
 from .core.fov import compute_visible, has_los as _has_los
 from .core.geometry import DIRS
 from .data.classes import CLASSES
-from .data.monsters import GRADES, MONSTER_SKILLS, display_color
+from .data.monsters import (AGGRO_BASE, AGGRO_DEPTH_STEP, AGGRO_MAX, GRADES, MONSTER_DEATHRATTLES,
+                            MONSTER_SKILLS, display_color)
 from .data.skills import SKILLS
 from .systems import combat, equipment as equip_sys, progression, skills as skill_sys, shop as shop_sys
 
@@ -32,6 +34,9 @@ OVERLAY_SHOP = 'shop'
 OVERLAY_FORGE = 'forge'
 OVERLAY_CHARACTER = 'character'
 OVERLAY_BESTIARY = 'bestiary'
+OVERLAY_COMPARE = 'compare'
+OVERLAY_BAG = 'bag'
+OVERLAY_SELL = 'sell'
 
 
 class Game:
@@ -47,6 +52,7 @@ class Game:
         self.monsters = []
         self.items = []
         self.merchant = None
+        self.merchant_seen = False   # 商人一旦进入视野就常亮显示
         self.shop = None
         self.overlay = None
         self.overlay_queue = deque()
@@ -61,12 +67,15 @@ class Game:
         self.monsters = level.monsters
         self.items = level.items
         self.merchant = level.merchant
+        self.merchant_seen = False
         self.shop = None  # 每层的商店库存独立, 进入该层后首次开店时生成
         self.explored = set()
         self.visible = set()
 
         p = self.player
         p.x, p.y = level.start
+        p.revive_used = 0      # 每层重置套装复活次数
+        p.debuffs = []
         self.messages.clear()
         self.add_msg(f'你来到了地牢第 {depth} 层, 这层有地牢商人 (&)。', 'cyan')
         if level.is_final:
@@ -84,21 +93,42 @@ class Game:
 
     def update_fov(self):
         p = self.player
-        self.visible = compute_visible(self.grid, p.x, p.y, FOV_RADIUS)
+        radius = FOV_RADIUS + int(round(FOV_RADIUS * p.mod('fov_pct') / 100))
+        self.visible = compute_visible(self.grid, p.x, p.y, radius)
         self.explored |= self.visible
+        if self.merchant and self.merchant in self.visible:
+            self.merchant_seen = True
         for m in self.monsters:
             if (m.x, m.y) in self.visible:
                 self._record_bestiary(m)
 
     def _record_bestiary(self, m):
-        """记录交手过的怪物信息 (图鉴按种族归类, 保留更强的快照)。"""
+        """记录交手过的怪物信息 (图鉴按种族归类, 保留更强快照)。"""
         key = m.base_name or m.name
         skills = []
-        for sid in (m.species_skill, m.race_skill):
+        seen = set()
+        # 主动技能 (Boss 机制在 abilities 中) + 专属/种族技能, 均带效果说明
+        for ab in list(m.abilities) + [{'id': m.species_skill}, {'id': m.race_skill}]:
+            sid = ab.get('id')
             sk = MONSTER_SKILLS.get(sid)
-            if sk:
-                skills.append(f'{sk["name"]}({"主动" if sk["type"] == "active" else "被动"})')
+            if not sk or sid in seen:
+                continue
+            seen.add(sid)
+            skills.append({'name': sk['name'], 'type': '主动' if sk['type'] == 'active' else '被动',
+                           'desc': sk['desc']})
         drop = SKILLS[m.drop_skill]['name'] if m.drop_skill else ''
+        traits = []
+        if m.attack_range > 1:
+            traits.append({'name': '攻击距离', 'type': '特性',
+                           'desc': f'可以从 {m.attack_range} 格内发动攻击'})
+        if m.revives:
+            traits.append({'name': '多条命', 'type': '特性',
+                           'desc': f'被击败后复活 {m.revives} 次 (回复 40% 生命)'})
+        if m.deathrattle:
+            dr = MONSTER_DEATHRATTLES.get(m.deathrattle, {})
+            traits.append({'name': f'亡语·{dr.get("name", m.deathrattle)}', 'type': '特性',
+                           'desc': dr.get('desc', '死亡时触发效果')})
+        skills = traits + skills
         kind_label = {'midboss': '道中boss', 'hidden_boss': '隐藏boss', 'final_boss': '最终boss'}.get(m.kind, '')
         entry = {
             'name': key, 'sym': m.sym, 'color': display_color(m.grade, m.kind, m.color),
@@ -115,6 +145,120 @@ class Game:
 
     def add_msg(self, text, color='white'):
         self.messages.append((text, color))
+
+    # ---------- 玩家减益 / 永久吸取 / 死亡与复活 ----------
+
+    def _apply_debuff(self, key, value, turns):
+        """给玩家施加临时减益 (在 Player.mod 中从属性修正里扣除)。"""
+        p = self.player
+        for d in p.debuffs:
+            if d['key'] == key:
+                d['value'] = max(d['value'], value)
+                d['turns'] = max(d['turns'], turns + 1)
+                return
+        p.debuffs.append({'key': key, 'value': value, 'turns': turns + 1})
+
+    _DRAIN_FLOORS = {'base_max_hp': 20, 'base_max_mp': 0, 'base_atk': 3, 'base_df': 1}
+
+    def _drain_stat(self, stat, pct):
+        """永久降低玩家某项基础属性上限; 返回实际降低的数值。"""
+        p = self.player
+        cur = getattr(p, stat)
+        loss = max(1, int(cur * pct / 100))
+        new = max(self._DRAIN_FLOORS.get(stat, 0), cur - loss)
+        loss = cur - new
+        if loss <= 0:
+            return 0
+        setattr(p, stat, new)
+        if stat == 'base_max_hp':
+            p.hp = min(p.hp, p.max_hp)
+        elif stat == 'base_max_mp':
+            p.mp = min(p.mp, p.max_mp)
+        return loss
+
+    def _handle_player_death(self, source, text=None):
+        """玩家生命 <= 0: 先尝试套装复活, 否则死亡; 返回是否真的死亡。"""
+        p = self.player
+        if p.hp > 0:
+            return False
+        if p.mod('revive_once') > p.revive_used:
+            p.revive_used += 1
+            p.hp = max(1, int(p.max_hp * 0.3))
+            self.add_msg(f'暗影不灭! 你从死亡边缘归来, 回复 {p.hp} 点生命!', 'bright_magenta')
+            return False
+        p.hp = 0
+        self.status = 'dead'
+        self.add_msg(text or f'你被 {source} 击败了……', 'bright_red')
+        return True
+
+    def _spawn_minions(self, m, count, templates=None):
+        """在怪物周围召唤援军, 返回实际召唤数量。"""
+        spawned = 0
+        for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)):
+            if spawned >= count:
+                break
+            nx, ny = m.x + dx, m.y + dy
+            if not (0 <= nx < MAP_W and 0 <= ny < MAP_H) or self._is_blocked(nx, ny):
+                continue
+            if self.grid[ny][nx] == HAZARD:
+                continue
+            if templates:
+                tpl_name = templates[spawned % len(templates)]
+            elif m.base_name in dungeon.TEMPLATE_BY_NAME:
+                tpl_name = m.base_name
+            else:
+                tpl_name = dungeon.pick_template(self.rng, self.depth)[0]
+            minion = dungeon.spawn_summon(self.rng, tpl_name, self.depth, nx, ny)
+            minion.aggro = True
+            self.monsters.append(minion)
+            spawned += 1
+        return spawned
+
+    def _trigger_deathrattle(self, m):
+        """亡语: 怪物死亡时触发 (自爆 / 酸液 / 诅咒 / 召唤)。"""
+        dr = m.deathrattle
+        if not dr:
+            return
+        m.deathrattle = ''
+        p = self.player
+        info = MONSTER_DEATHRATTLES.get(dr, {})
+        name = info.get('name', dr)
+        if dr == 'bone_burst':
+            dist = max(abs(m.x - p.x), abs(m.y - p.y))
+            if dist <= 2:
+                raw = max(1, int(m.atk * 1.2) - p.df)
+                dmg = max(1, int(raw * (100 - min(75, p.mod('dmg_reduce'))) / 100))
+                if p.mod('mana_shield') > 0 and p.mp > 0:
+                    absorb = min(dmg * p.mod('mana_shield') // 100, p.mp // 2)
+                    if absorb > 0:
+                        p.mp -= absorb * 2
+                        dmg -= absorb
+                p.hp -= dmg
+                self.add_msg(f'{m.name} 的【{name}】炸开, 你受到 {dmg} 点伤害!', 'red')
+                self._handle_player_death(name)
+        elif dr == 'acid':
+            tiles = 0
+            for dx in range(-2, 3):
+                for dy in range(-2, 3):
+                    nx, ny = m.x + dx, m.y + dy
+                    if not (0 <= nx < MAP_W and 0 <= ny < MAP_H):
+                        continue
+                    if (nx, ny) == (p.x, p.y) or self.grid[ny][nx] != FLOOR:
+                        continue
+                    if self.merchant and (nx, ny) == self.merchant:
+                        continue
+                    self.grid[ny][nx] = HAZARD
+                    tiles += 1
+            if tiles:
+                self.add_msg(f'{m.name} 的【{name}】腐蚀了地面: {tiles} 格变成酸液!', 'yellow')
+        elif dr == 'weaken':
+            self._apply_debuff('atk_pct', 20, 3)
+            self._apply_debuff('df_pct', 20, 3)
+            self.add_msg(f'{m.name} 的【{name}】诅咒了你: 攻击/防御 -20% (3 回合)!', 'red')
+        elif dr == 'spawn':
+            spawned = self._spawn_minions(m, 1)
+            if spawned:
+                self.add_msg(f'{m.name} 的【{name}】召唤了 {spawned} 个援军!', 'red')
 
     def step(self, key):
         """处理一次按键输入, 返回当前游戏状态。"""
@@ -133,6 +277,9 @@ class Game:
             return self.status
         if k == 'b':
             self.overlay = {'type': OVERLAY_BESTIARY, 'page': 0}
+            return self.status
+        if k == 'i':
+            self.overlay = {'type': OVERLAY_BAG, 'page': 0, 'note': ''}
             return self.status
         if k == 'p':
             self._drink_potion(heal=True)
@@ -198,11 +345,24 @@ class Game:
             self._player_attack(target)
         elif self.grid[ny][nx] != WALL:
             p.x, p.y = nx, ny
+            if self._step_on_hazard():
+                return
             self._pick_up()
             self.update_fov()
         else:
             return
         self._end_player_turn()
+
+    def _step_on_hazard(self):
+        """踩到酸液等危险地面: 受到伤害并消耗该格。返回玩家是否已死亡。"""
+        p = self.player
+        if self.grid[p.y][p.x] != HAZARD:
+            return False
+        dmg = max(2, int(p.max_hp * HAZARD_DMG_PCT / 100))
+        p.hp -= dmg
+        self.grid[p.y][p.x] = FLOOR
+        self.add_msg(f'你踩到酸液, 受到 {dmg} 点伤害!', 'yellow')
+        return self._handle_player_death('酸液')
 
     # ---------- 玩家攻击与击杀 ----------
 
@@ -228,22 +388,43 @@ class Game:
         total = 0
         crit = False
         dodged = False
-        for _ in range(hits):
+
+        def one_hit(mult_):
+            nonlocal total, crit, dodged
             if m.hp <= 0:
-                break
+                return
             if m.dodge > 0 and self.rng.randint(1, 100) <= min(60, m.dodge):
                 dodged = True
-                continue
+                return
             dmg, is_crit = combat.roll_hit(
-                p.atk, m.df, self.rng, mult=mult, bonus=bonus + p.df * def_scale,
+                p.atk, m.df, self.rng, mult=mult_, bonus=bonus + p.df * def_scale,
                 spell_pct=p.mod('spell_pct') if spell else 0,
                 execute=p.mod('execute'), target_low=m.hp * 100 <= m.max_hp * 30,
-                crit=p.mod('crit'), crit_mult=p.mod('crit_mult'))
+                crit=p.mod('crit') + (p.mod('spell_crit') if spell else 0),
+                crit_mult=p.mod('crit_mult'))
             if m.dmg_reduce > 0:
                 dmg = max(1, int(dmg * (100 - min(75, m.dmg_reduce)) / 100))
             crit = crit or is_crit
             m.hp -= dmg
             total += dmg
+
+        for _ in range(hits):
+            one_hit(mult)
+        combo = p.mod('combo_chance')
+        if total > 0 and combo > 0 and m.hp > 0 and self.rng.randint(1, 100) <= combo:
+            self.add_msg(f'疾风连击! 你追加了一次攻击!', 'bright_green')
+            one_hit(mult * 0.5)
+        burn = p.mod('burn_chance')
+        if total > 0 and burn > 0 and m.hp > 0 and self.rng.randint(1, 100) <= burn:
+            turns, dmg = 3, max(1, int(p.atk * 0.15))
+            m.dot_turns = max(m.dot_turns, turns)
+            m.dot_dmg = max(m.dot_dmg, dmg)
+            self.add_msg(f'炎龙灼烧! {m.name} 陷入灼烧 ({turns} 回合, 每回合 {dmg} 伤害)!', 'bright_red')
+        stun_chance = p.mod('stun_chance')
+        if total > 0 and stun_chance > 0 and m.hp > 0 and m.stun <= 0:
+            if self.rng.randint(1, 100) <= stun_chance:
+                m.stun = 1
+                self.add_msg(f'不屈之心的力量震慑了 {m.name}, 眩晕 1 回合!', 'bright_cyan')
         healed = 0
         pct = drain + p.mod('lifesteal_hit')
         if total > 0 and pct > 0 and p.hp < p.max_hp:
@@ -252,12 +433,29 @@ class Game:
         return total, crit, healed, dodged
 
     def _on_monster_killed(self, m):
+        # 多条命: 首次被击败时复活
+        if m.revives > 0 and m.hp <= 0:
+            m.revives -= 1
+            m.hp = max(1, int(m.max_hp * 0.4))
+            m.stun = 0
+            self.add_msg(f'{m.name} 倒下后又重新站了起来 (剩余复活 {m.revives} 次)!', 'bright_red')
+            return
         if m in self.monsters:
             self.monsters.remove(m)
         p = self.player
         p.kills += 1
         p.gold += m.gold
-        self.add_msg(f'{m.name} 被击败了! +{m.xp} 经验, +{m.gold} 金币。', 'bright_green')
+        mp_gain = 0
+        mp_on_kill = p.mod('mp_on_kill')
+        mp_pct = p.mod('mp_on_kill_pct')
+        want_mp = mp_on_kill + int(p.max_mp * mp_pct / 100)
+        if want_mp > 0 and p.mp < p.max_mp:
+            mp_gain = min(max(1, want_mp), p.max_mp - p.mp)
+            p.mp += mp_gain
+        msg = f'{m.name} 被击败了! +{m.xp} 经验, +{m.gold} 金币'
+        if mp_gain > 0:
+            msg += f', +{mp_gain} 法力'
+        self.add_msg(msg + '。', 'bright_green')
         lk = p.mod('lifesteal_kill')
         if lk > 0 and p.hp < p.max_hp:
             healed = min(max(1, int(p.max_hp * lk / 100)), p.max_hp - p.hp)
@@ -269,9 +467,11 @@ class Game:
             return
         self._roll_drops(m)
         self._gain_exp(m.xp)
+        if self.status == 'running':
+            self._trigger_deathrattle(m)
 
     def _roll_drops(self, m):
-        """头领 / 领主 概率掉落装备, 小概率掉落该怪物的种族技能。"""
+        """头领 / 领主 概率掉落装备、药水, 小概率掉落该怪物的种族技能; 所有掉落均有播报。"""
         if m.grade not in ('head', 'lord'):
             return
         p = self.player
@@ -282,25 +482,31 @@ class Game:
             item = equip_sys.generate_equipment(self.rng, self.depth, exclude_names=owned)
             if item is not None:
                 self.items.append(Item(m.x, m.y, 'equip', 0, payload=item))
-                self.add_msg(f'{m.name} 掉落了 {equip_sys.full_name(item)}!', 'bright_cyan')
+                self.add_msg(f'【掉落】{m.name} 掉落了 {equip_sys.full_name(item)}!', 'bright_cyan')
+        if self.rng.random() < g.get('potion_chance', 0.0):
+            kind = 'potion' if self.rng.random() < 0.65 else 'mana'
+            self.items.append(Item(m.x, m.y, kind, 0))
+            potion_name = '治疗药水' if kind == 'potion' else '法力药水'
+            self.add_msg(f'【掉落】{m.name} 掉落了 {potion_name}!', 'bright_magenta')
         if m.drop_skill and self.rng.random() < g['skill_chance']:
             sk = SKILLS[m.drop_skill]
             if m.drop_skill in p.skills:
                 result, _ = progression.learn_skill(p, m.drop_skill)
                 if result == 'upgraded':
                     lvl = progression.skill_level(p, m.drop_skill)
-                    self.add_msg(f'{m.name} 掉落了种族技能【{sk["name"]}】, 升到 Lv.{lvl}!', 'bright_green')
+                    self.add_msg(f'【掉落】{m.name} 的种族技能【{sk["name"]}】升到 Lv.{lvl}!',
+                                 'bright_green')
                 else:
                     gold = 20 + self.depth * 10
                     p.gold += gold
-                    self.add_msg(f'【{sk["name"]}】已满级, 折算为 {gold} 金币。', 'yellow')
-            elif len(p.skills) < MAX_SKILLS:
+                    self.add_msg(f'【掉落】【{sk["name"]}】已满级, 折算为 {gold} 金币。', 'yellow')
+            elif progression.skill_slots_used(p) < MAX_SKILLS:
                 progression.learn_skill(p, m.drop_skill)
-                self.add_msg(f'{m.name} 掉落了种族技能【{sk["name"]}】! {sk["desc"]}', 'bright_green')
+                self.add_msg(f'【掉落】{m.name} 掉落了种族技能【{sk["name"]}】! {sk["desc"]}', 'bright_green')
             else:
                 gold = 20 + self.depth * 10
                 p.gold += gold
-                self.add_msg(f'技能栏已满, 种族技能【{sk["name"]}】折算为 {gold} 金币。', 'yellow')
+                self.add_msg(f'【掉落】技能栏已满, 种族技能【{sk["name"]}】折算为 {gold} 金币。', 'yellow')
 
     # ---------- 成长与转职 ----------
 
@@ -322,6 +528,11 @@ class Game:
         else:
             gains = progression.apply_normal_level_up(p, self.rng)
             self.add_msg(f'你升到了 {p.lvl} 级! {gains}', 'bright_cyan')
+        if progression.is_heart_level(p.lvl):
+            upgraded = progression.upgrade_heart_skill(p)
+            if upgraded:
+                sk, lvl = upgraded
+                self.add_msg(f'职业被动【{sk["name"]}】自动升到 Lv.{lvl}!', 'bright_magenta')
 
     def _queue_promotion(self, lvl):
         options = progression.promotion_options(self.player, lvl)
@@ -342,6 +553,9 @@ class Game:
         p.cls = cid
         cls = CLASSES[cid]
         self.add_msg(f'你转职成为了【{cls["name"]}】! {cls["desc"]}', cls['color'])
+        sid, heart = progression.grant_heart_skill(p, cid)
+        if sid:
+            self.add_msg(f'你自动领悟了职业技能【{heart["name"]}】Lv.1! (按 c 查看效果)', 'bright_magenta')
         self.overlay_queue.append({'type': OVERLAY_SKILL, 'cls': cid,
                                    'options': progression.roll_skill_options(p, cid, self.rng),
                                    'rerolls': 0, 'note': ''})
@@ -377,7 +591,8 @@ class Game:
         if p.mp < sk['cost']:
             self.add_msg(f'法力不足, 【{name}】需要 {sk["cost"]} 点法力。', 'gray')
             return
-        targets, error = skill_sys.select_targets(sk, p, self.monsters, self.visible, self.rng)
+        targets, error = skill_sys.select_targets(sk, p, self.monsters, self.visible, self.rng,
+                                                  range_bonus=p.mod('skill_range'))
         if error:
             self.add_msg(error, 'gray')
             return
@@ -431,10 +646,16 @@ class Game:
         for b in p.buffs:
             b['turns'] -= 1
         p.buffs = [b for b in p.buffs if b['turns'] > 0]
+        for d in p.debuffs:
+            d['turns'] -= 1
+        p.debuffs = [d for d in p.debuffs if d['turns'] > 0]
         regen = p.mod('mp_regen')
         if regen and p.mp < p.max_mp:
             p.mp = min(p.max_mp, p.mp + regen)
         hp_regen = p.mod('hp_regen')
+        hp_regen_pct = p.mod('hp_regen_pct')
+        if hp_regen_pct > 0 and p.hp < p.max_hp:
+            hp_regen += max(1, int(p.max_hp * hp_regen_pct / 100))
         if hp_regen and p.hp < p.max_hp:
             p.hp = min(p.max_hp, p.hp + hp_regen)
 
@@ -445,9 +666,7 @@ class Game:
             p.dot_turns -= 1
             self.add_msg(f'你受到持续伤害 {p.dot_dmg} 点!', 'red')
             if p.hp <= 0:
-                p.hp = 0
-                self.status = 'dead'
-                self.add_msg('你被持续伤害击倒了……', 'bright_red')
+                self._handle_player_death('持续伤害', '你被持续伤害击倒了……')
 
     # ---------- 界面交互 (转职 / 技能选择 / 商店 / 铸造 / 属性 / 图鉴) ----------
 
@@ -477,6 +696,12 @@ class Game:
             self._handle_shop_key(k, key, ov)
         elif ov['type'] == OVERLAY_FORGE:
             self._handle_forge_key(k, key, ov)
+        elif ov['type'] == OVERLAY_COMPARE:
+            self._handle_compare_key(k, key, ov)
+        elif ov['type'] == OVERLAY_BAG:
+            self._handle_bag_key(k, key, ov)
+        elif ov['type'] == OVERLAY_SELL:
+            self._handle_sell_key(k, key, ov)
         elif ov['type'] in (OVERLAY_CHARACTER, OVERLAY_BESTIARY):
             # 页数由渲染时计算并写回 overlay (ov['pages'])
             pages = max(1, ov.get('pages', 1))
@@ -533,6 +758,12 @@ class Game:
             else:
                 self.overlay = {'type': OVERLAY_FORGE, 'options': options, 'note': ''}
             return
+        if k == 's':
+            if not self.player.bag_items:
+                ov['note'] = '背包里没有可以出售的装备。'
+            else:
+                self.overlay = {'type': OVERLAY_SELL, 'note': ''}
+            return
         if k.isdigit():
             idx = int(k) - 1
             if not (0 <= idx < len(ov['stock'])):
@@ -542,10 +773,152 @@ class Game:
             reason = shop_sys.purchase_block_reason(self.player, item)
             if reason:
                 ov['note'] = reason
+            elif item['kind'] == 'equipment' and self.player.equipment.get(item['item']['slot']):
+                self._open_compare(item['item'], source='shop', stock_item=item)
             else:
                 ov['note'] = shop_sys.buy(self.player, item)
         else:
-            ov['note'] = '数字键购买  u 铸造升级  r 刷新  q 离开'
+            ov['note'] = '数字键购买  u 铸造升级  s 出售背包装备  r 刷新  q 离开'
+
+    # ---------- 装备对比 / 背包 / 出售 ----------
+
+    def _open_compare(self, item, source, stock_item=None, bag_index=None):
+        """打开装备对比面板 (与当前同部位装备比较, 决定是否换下)。"""
+        old = self.player.equipment.get(item['slot'])
+        self.overlay = {'type': OVERLAY_COMPARE, 'item': item, 'old': old, 'source': source,
+                        'stock': stock_item, 'bag_index': bag_index, 'note': ''}
+
+    def _pay_shop_item(self, stock_item):
+        """购买确认时扣金币并把商品标记为已售出。"""
+        p = self.player
+        if p.gold < stock_item['price']:
+            return False
+        p.gold -= stock_item['price']
+        stock_item['sold'] = True
+        return True
+
+    def _after_compare(self, ov):
+        """对比结束: 商店购买回到商店面板, 其余回到地图。"""
+        if ov['source'] == 'shop':
+            self.overlay = self.shop
+            if self.shop is not None:
+                self.shop['note'] = f'已购买 {ov["item"]["name"]}!'
+        else:
+            self.overlay = None
+
+    def _handle_compare_key(self, k, raw_key, ov):
+        p = self.player
+        item = ov['item']
+        old = ov['old']
+        source = ov['source']
+        if k in ('q', '\r', '\n') or raw_key == 'ESC':
+            if source == 'shop':
+                self.overlay = self.shop
+                if self.shop is not None:
+                    self.shop['note'] = '你放弃了购买。'
+            elif source == 'bag':
+                self.overlay = {'type': OVERLAY_BAG, 'page': 0, 'note': ''}
+            else:
+                self.add_msg(f'你丢弃了 {equip_sys.full_name(item)}。', 'gray')
+                self.overlay = None
+            return
+        if source == 'bag':
+            if k == '1':
+                equipped = p.bag_remove_item(ov['bag_index'])
+                old_eq = equip_sys.equip_item(p, equipped)
+                if old_eq is not None:
+                    p.bag_add_item(old_eq)
+                msg = f'装备了 {equip_sys.full_name(item)}!'
+                if old_eq is not None:
+                    msg += f' {old_eq["name"]} 放回背包。'
+                self.add_msg(msg, 'bright_cyan')
+                self.overlay = {'type': OVERLAY_BAG, 'page': 0, 'note': ''}
+            elif k == 'x':
+                p.bag_remove_item(ov['bag_index'])
+                self.add_msg(f'丢弃了 {equip_sys.full_name(item)}。', 'gray')
+                self.overlay = {'type': OVERLAY_BAG, 'page': 0, 'note': ''}
+            else:
+                ov['note'] = '1 装备  x 丢弃  q 返回背包'
+            return
+        need_pay = source == 'shop'
+        price = ov['stock']['price'] if need_pay else 0
+        if k == '1':
+            if need_pay and p.gold < price:
+                ov['note'] = f'金币不足! 需要 {price} 金币。'
+                return
+            if need_pay:
+                self._pay_shop_item(ov['stock'])
+            old_eq = equip_sys.equip_item(p, item)
+            msg = f'装备了 {equip_sys.full_name(item)}!'
+            if old_eq is not None:
+                if p.bag_add_item(old_eq):
+                    msg += f' 换下的 {old_eq["name"]} 放入背包。'
+                else:
+                    refund = equip_sys.sell_value(old_eq)
+                    p.gold += refund
+                    msg += f' 背包已满, 换下的 {old_eq["name"]} 卖出回收 {refund} 金币。'
+            self.add_msg(msg, 'bright_cyan')
+            self._after_compare(ov)
+        elif k == '2':
+            if need_pay and p.gold < price:
+                ov['note'] = f'金币不足! 需要 {price} 金币。'
+                return
+            if not p.bag_add_item(item):
+                ov['note'] = '背包已满! 可按 3 换上并卖出旧装备, 或按 q 放弃新装备。'
+                return
+            if need_pay:
+                self._pay_shop_item(ov['stock'])
+            self.add_msg(f'{equip_sys.full_name(item)} 放入背包 (未更换)。', 'bright_white')
+            self._after_compare(ov)
+        elif k == '3':
+            if need_pay and p.gold < price:
+                ov['note'] = f'金币不足! 需要 {price} 金币。'
+                return
+            if need_pay:
+                self._pay_shop_item(ov['stock'])
+            old_eq = equip_sys.equip_item(p, item)
+            msg = f'装备了 {equip_sys.full_name(item)}!'
+            if old_eq is not None:
+                refund = equip_sys.sell_value(old_eq)
+                p.gold += refund
+                msg += f' 卖出换下的 {old_eq["name"]} 回收 {refund} 金币。'
+            self.add_msg(msg, 'bright_cyan')
+            self._after_compare(ov)
+        else:
+            ov['note'] = '1 换上(旧的入背包)  2 不换(新的入背包)  3 换上并卖出旧装备  q 放弃'
+
+    def _handle_bag_key(self, k, raw_key, ov):
+        p = self.player
+        if k in ('q', 'i', '\r', '\n') or raw_key == 'ESC':
+            self._close_overlay()
+            return
+        if k.isdigit():
+            idx = int(k) - 1
+            if 0 <= idx < len(p.bag_items):
+                self._open_compare(p.bag_items[idx], source='bag', bag_index=idx)
+            else:
+                ov['note'] = '没有这件装备。'
+        else:
+            ov['note'] = '数字键查看装备, q 关闭'
+
+    def _handle_sell_key(self, k, raw_key, ov):
+        p = self.player
+        if k in ('q', 's', '\r', '\n') or raw_key == 'ESC':
+            self.overlay = self.shop
+            return
+        if k.isdigit():
+            idx = int(k) - 1
+            if 0 <= idx < len(p.bag_items):
+                item = p.bag_items.pop(idx)
+                gold = equip_sys.sell_value(item)
+                p.gold += gold
+                ov['note'] = f'卖出 {equip_sys.full_name(item)}, 获得 {gold} 金币!'
+                if self.shop is not None:
+                    self.shop['note'] = ov['note']
+            else:
+                ov['note'] = '没有这件装备。'
+        else:
+            ov['note'] = '数字键出售装备, q 返回商店。'
 
     def _handle_forge_key(self, k, raw_key, ov):
         if k in ('q', 'u') or raw_key == 'ESC' or k in ('\r', '\n'):
@@ -570,28 +943,34 @@ class Game:
     def _pick_up(self):
         p = self.player
         for it in [i for i in self.items if (i.x, i.y) == (p.x, p.y)]:
+            if it.kind in ('potion', 'mana'):
+                stack = 'potion' if it.kind == 'potion' else 'mana'
+                label = '治疗药水' if it.kind == 'potion' else '法力药水'
+                if p.bag_add(stack, 1) == 0:
+                    self.add_msg(f'背包放不下{label}了 (每种药水占 1 格, 每格最多 {POTION_STACK} 个)。',
+                                 'gray')
+                    continue
+                self.items.remove(it)
+                self.add_msg(f'你捡到一瓶{label} ({p.bag_count(stack)}/{POTION_STACK})。',
+                             'bright_magenta' if stack == 'potion' else 'bright_blue')
+                continue
             self.items.remove(it)
-            if it.kind == 'potion':
-                p.potions += 1
-                self.add_msg('你捡到一瓶治疗药水 (按 p 使用)。', 'bright_magenta')
-            elif it.kind == 'mana':
-                p.mana_potions += 1
-                self.add_msg('你捡到一瓶法力药水 (按 m 使用)。', 'bright_blue')
-            elif it.kind == 'gold':
+            if it.kind == 'gold':
                 p.gold += it.value
                 self.add_msg(f'你捡到 {it.value} 枚金币。', 'yellow')
             elif it.kind == 'equip' and it.payload:
                 item = it.payload
                 if item['name'] in equip_sys.owned_names(p):
-                    gold = max(1, equip_sys.price_of(item, self.depth) // 2)
+                    gold = equip_sys.sell_value(item)
                     p.gold += gold
                     self.add_msg(f'重复的 {item["name"]} 已折算为 {gold} 金币。', 'yellow')
+                elif p.equipment.get(item['slot']) is None:
+                    equip_sys.equip_item(p, item)
+                    self.add_msg(f'装备了 {equip_sys.full_name(item)} ({equip_sys.mods_text(item)})!',
+                                 'bright_cyan')
                 else:
-                    old = equip_sys.equip_item(p, item)
-                    if old is not None:
-                        self.add_msg(f'装备了 {equip_sys.full_name(item)}, 替换了 {old["name"]}!', 'bright_cyan')
-                    else:
-                        self.add_msg(f'装备了 {equip_sys.full_name(item)} ({equip_sys.mods_text(item)})!', 'bright_cyan')
+                    # 与当前装备对比, 由玩家决定是否换下
+                    self._open_compare(item, source='pickup')
 
     # ---------- 怪物行动 ----------
 
@@ -631,7 +1010,10 @@ class Game:
             self._check_summons(m)
             p = self.player
             dist = max(abs(m.x - p.x), abs(m.y - p.y))
-            aggro_range = 5 if m.kind == 'hidden_boss' else 8
+            # 怪物视野 (索敌距离) 随层数提升
+            aggro_range = min(AGGRO_MAX, AGGRO_BASE + self.depth // AGGRO_DEPTH_STEP)
+            if m.kind == 'hidden_boss':
+                aggro_range = max(4, aggro_range - 3)
             if not m.aggro and dist <= aggro_range and self.has_los(m.x, m.y, p.x, p.y):
                 m.aggro = True
                 self._record_bestiary(m)
@@ -643,6 +1025,8 @@ class Game:
                 continue
             if dist == 1:
                 self._monster_act(m)
+            elif dist <= m.attack_range and self.has_los(m.x, m.y, p.x, p.y):
+                self._monster_act(m)      # 远程攻击
             else:
                 self._monster_chase(m)
             self._tick_monster(m)
@@ -662,22 +1046,12 @@ class Game:
                 continue
             if m.hp <= m.max_hp * s['pct']:
                 s['done'] = True
-                spawned = 0
-                for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)):
-                    if spawned >= s['count']:
-                        break
-                    nx, ny = m.x + dx, m.y + dy
-                    if 0 <= nx < MAP_W and 0 <= ny < MAP_H and not self._is_blocked(nx, ny):
-                        tpl_name = s['templates'][spawned % len(s['templates'])]
-                        minion = dungeon.spawn_summon(self.rng, tpl_name, self.depth, nx, ny)
-                        minion.aggro = True
-                        self.monsters.append(minion)
-                        spawned += 1
+                spawned = self._spawn_minions(m, s['count'], templates=s.get('templates'))
                 if spawned:
                     self.add_msg(f'{m.name} 召唤了 {spawned} 个援军!', 'bright_red')
 
     def _monster_act(self, m):
-        """怪物相邻时的行动: 优先使用冷却完毕的主动技能, 否则普通攻击。"""
+        """怪物行动 (相邻或远程): 优先使用冷却完毕的主动技能, 否则普通攻击。"""
         for ab in m.abilities:
             if m.cooldowns.get(ab['id'], 0) > 0:
                 continue
@@ -685,6 +1059,22 @@ class Game:
             if kind in ('heavy', 'poison'):
                 m.cooldowns[ab['id']] = ab.get('cooldown', 3)
                 self._monster_attack(m, mult=ab.get('mult', 1.0), skill_name=ab['name'], dot=ab.get('dot'))
+                return
+            if kind == 'drain':
+                m.cooldowns[ab['id']] = ab.get('cooldown', 4)
+                self._monster_attack(m, mult=ab.get('mult', 1.0), skill_name=ab['name'],
+                                     drain=(ab.get('stat', 'base_max_hp'), ab.get('pct', 4)))
+                return
+            if kind == 'weaken':
+                m.cooldowns[ab['id']] = ab.get('cooldown', 4)
+                self._monster_attack(m, mult=ab.get('mult', 1.0), skill_name=ab['name'],
+                                     weaken=(ab.get('key', 'atk_pct'), ab.get('pct', 25),
+                                             ab.get('turns', 3)))
+                return
+            if kind == 'mana_burn':
+                m.cooldowns[ab['id']] = ab.get('cooldown', 4)
+                self._monster_attack(m, mult=ab.get('mult', 1.0), skill_name=ab['name'],
+                                     mana_burn=ab.get('pct', 30))
                 return
             if kind == 'heal' and m.hp < m.max_hp * 0.8:
                 m.cooldowns[ab['id']] = ab.get('cooldown', 4)
@@ -726,7 +1116,8 @@ class Game:
                 m.x, m.y = nx, ny
                 return
 
-    def _monster_attack(self, m, mult=1.0, skill_name=None, dot=None):
+    def _monster_attack(self, m, mult=1.0, skill_name=None, dot=None, drain=None, weaken=None,
+                        mana_burn=None):
         p = self.player
         if m.enrage_pct and not m.enraged and m.hp <= m.max_hp * m.enrage_pct:
             m.enraged = True
@@ -741,6 +1132,7 @@ class Game:
         if m.crit > 0 and self.rng.randint(1, 100) <= min(60, m.crit):
             crit = True
             mult *= 1.6
+        dist = max(abs(m.x - p.x), abs(m.y - p.y))
         dmg, mp_spent, absorbed = combat.monster_damage(
             int(eff_atk), p.df, self.rng, dmg_reduce=p.mod('dmg_reduce'),
             mana_shield=p.mod('mana_shield'), mp=p.mp, mult=mult)
@@ -749,21 +1141,35 @@ class Game:
             self.add_msg(f'魔力护盾吸收了 {absorbed} 点伤害。', 'bright_cyan')
         p.hp -= dmg
         mark = '暴击! ' if crit else ''
+        far = '从远处' if dist > 1 else ''
         if skill_name:
-            self.add_msg(f'{mark}{m.name} 使用【{skill_name}】攻击你, 造成 {dmg} 点伤害!', 'red')
+            self.add_msg(f'{mark}{m.name} {far}使用【{skill_name}】攻击你, 造成 {dmg} 点伤害!', 'red')
         else:
-            self.add_msg(f'{mark}{m.name} 攻击你, 造成 {dmg} 点伤害!', 'red')
+            self.add_msg(f'{mark}{m.name} {far}攻击你, 造成 {dmg} 点伤害!', 'red')
         if m.lifesteal > 0 and dmg > 0 and m.hp < m.max_hp:
             heal = min(m.max_hp - m.hp, max(1, int(dmg * m.lifesteal / 100)))
             m.hp += heal
-        if p.hp <= 0:
-            p.hp = 0
-            self.status = 'dead'
-            self.add_msg(f'你被 {m.name} 击败了……', 'bright_red')
+        if self._handle_player_death(m.name):
             return
         if dot:
             p.dot_turns, p.dot_dmg = dot
             self.add_msg(f'你受到诅咒, 每回合损失 {dot[1]} 点生命!', 'red')
+        if weaken:
+            key, pct, turns = weaken
+            self._apply_debuff(key, pct, turns)
+            label = '防御' if key == 'df_pct' else '攻击'
+            self.add_msg(f'你的{label}被削弱了 {pct}% ({turns} 回合)!', 'red')
+        if drain:
+            stat, pct = drain
+            loss = self._drain_stat(stat, pct)
+            if loss > 0:
+                label = {'base_max_hp': '生命上限', 'base_max_mp': '法力上限',
+                         'base_atk': '攻击', 'base_df': '防御'}.get(stat, stat)
+                self.add_msg(f'你的{label}被永久降低了 {loss} 点!', 'red')
+        if mana_burn and p.mp > 0:
+            burn = max(1, int(p.mp * mana_burn / 100))
+            p.mp = max(0, p.mp - burn)
+            self.add_msg(f'你的法力被燃烧了 {burn} 点!', 'red')
         thorns = p.mod('thorns')
         if thorns > 0 and m in self.monsters:
             tdmg = combat.thorns_damage(p.atk, thorns, m.df)

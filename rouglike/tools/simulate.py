@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from game import Game  # noqa: E402
 from game.config import MAP_H, MAP_W, MAX_DEPTH, MAX_SKILLS, STAIRS, WALL  # noqa: E402
+from game.data.classes import CLASS_LINEAGE, CLASSES  # noqa: E402
 from game.data.skills import SKILLS  # noqa: E402
 from game.systems import equipment as equip_sys, progression, shop as shop_sys  # noqa: E402
 
@@ -63,7 +64,7 @@ def skill_usable(game, sid, adj):
     if kind == 'strike':
         return bool(adj)
     if kind == 'nearest':
-        return game._nearest_visible(sk.get('range', 6)) is not None
+        return game._nearest_visible(sk.get('range', 6) + p.mod('skill_range')) is not None
     if kind == 'nova':
         near = [m for m in game.monsters if max(abs(m.x - p.x), abs(m.y - p.y)) <= sk.get('radius', 1)]
         return bool(near)
@@ -145,7 +146,7 @@ def shop_buy_digit(game, ov):
             if cur is not None and equip_sys.item_score(new_item) <= equip_sys.item_score(cur):
                 continue
         elif kind == 'skill':
-            if item['sid'] in p.skills or len(p.skills) >= MAX_SKILLS:
+            if item['sid'] in p.skills or progression.skill_slots_used(p) >= MAX_SKILLS:
                 continue
         elif kind == 'skill_upgrade':
             if item['sid'] not in p.skills:
@@ -174,6 +175,17 @@ def forge_digit(game, options):
     return None
 
 
+def compare_key(game, ov):
+    """装备对比面板的选择: 更好就换上, 否则丢弃/不买; 背包里的较差装备直接丢弃。"""
+    new, old = ov['item'], ov['old']
+    better = old is None or equip_sys.item_score(new) > equip_sys.item_score(old)
+    if ov['source'] == 'bag':
+        return '1' if better else 'x'
+    if better:
+        return '3' if old is not None else '1'
+    return 'q'
+
+
 def run_game(seed, max_steps=40000):
     game = Game(seed=seed)
     shop_done = set()
@@ -196,6 +208,12 @@ def run_game(seed, max_steps=40000):
             elif ov['type'] == 'forge':
                 digit = forge_digit(game, ov['options'])
                 game.step(digit if digit else 'q')
+            elif ov['type'] == 'compare':
+                game.step(compare_key(game, ov))
+            elif ov['type'] == 'bag':
+                game.step('q')
+            elif ov['type'] == 'sell':
+                game.step('q')
             elif ov['type'] == 'class':
                 opts = ov['options']
                 game.step(str((seed + ov['lvl']) % len(opts) + 1))
@@ -217,19 +235,44 @@ def main(argv=None):
     depths = Counter()
     classes = Counter()
     levels = []
+    won_levels = []
+    dead_levels = []
     tiers = Counter()
+    lineage_wins = Counter()
+    lineage_total = Counter()
     for seed in range(args.seeds):
         game = run_game(seed)
         stats[game.status] += 1
         depths[(game.status, game.depth)] += 1
         classes[game.player.cls or '-'] += 1
         levels.append(game.player.lvl)
+        lineage = CLASS_LINEAGE.get(game.player.cls)
+        if lineage:
+            lineage_total[lineage] += 1
+            if game.status == 'won':
+                lineage_wins[lineage] += 1
+        if game.status == 'won':
+            won_levels.append(game.player.lvl)
+        elif game.status == 'dead':
+            dead_levels.append(game.player.lvl)
         for item in game.player.equipment.values():
             tiers[item['tier']] += 1
     print(stats)
-    print('平均等级:', round(sum(levels) / len(levels), 2))
+    print('平均等级 (全部):', round(sum(levels) / len(levels), 2))
+    if won_levels:
+        print('通关平均等级: %.2f (范围 %d-%d)' % (sum(won_levels) / len(won_levels),
+                                             min(won_levels), max(won_levels)))
+    if dead_levels:
+        print('死亡平均等级: %.2f (范围 %d-%d)' % (sum(dead_levels) / len(dead_levels),
+                                              min(dead_levels), max(dead_levels)))
     print('深度分布:', dict(sorted(depths.items())))
     print('职业分布:', dict(classes))
+    print('各系别通关率:')
+    for lineage in ('warrior', 'mage', 'ranger'):
+        total = lineage_total.get(lineage, 0)
+        wins = lineage_wins.get(lineage, 0)
+        rate = (100.0 * wins / total) if total else 0.0
+        print('  %-8s %d/%d = %.1f%%' % (CLASSES[lineage]['name'], wins, total, rate))
     print('通关/死亡时装备等阶分布:', dict(tiers))
 
 

@@ -2,7 +2,19 @@
 """技能规则: 目标选择与等级效果缩放。"""
 
 from ..config import SKILL_LEVEL_GROWTH
-from ..data.skills import SKILLS
+from ..data.skills import MOD_LABELS, SKILLS, describe_mods
+
+TARGET_LABELS = {
+    'strike': '对相邻敌人',
+    'nearest': '对射程内最近敌人',
+    'nova': '对周围所有敌人',
+    'volley': '对所有可见敌人',
+    'multi': '对多个可见敌人',
+    'buff': '自身增益',
+    'heal': '自身治疗',
+}
+# 由 extra 文案描述、不在数值列表里重复显示的特殊字段
+_HIDDEN_MOD_KEYS = {'see_monster_hp'}
 
 
 def nearest_visible(player, monsters, visible, max_range):
@@ -14,10 +26,11 @@ def nearest_visible(player, monsters, visible, max_range):
     return min(cands, key=lambda m: (max(abs(m.x - player.x), abs(m.y - player.y)), m.hp))
 
 
-def select_targets(skill, player, monsters, visible, rng):
+def select_targets(skill, player, monsters, visible, rng, range_bonus=0):
     """按技能类型选择目标, 返回 (目标列表, 错误信息)。
 
     错误信息为 None 表示可以施放; buff / heal 类技能始终可施放。
+    range_bonus 为技能射程加成 (如狂猎之心/求知之心的射程 +1)。
     """
     kind = skill['kind']
     name = skill['name']
@@ -27,7 +40,7 @@ def select_targets(skill, player, monsters, visible, rng):
             return [], f'【{name}】需要相邻的敌人!'
         return [min(adj, key=lambda m: m.hp)], None
     if kind == 'nearest':
-        m = nearest_visible(player, monsters, visible, skill.get('range', 6))
+        m = nearest_visible(player, monsters, visible, skill.get('range', 6) + range_bonus)
         if m is None:
             return [], f'【{name}】范围内没有敌人!'
         return [m], None
@@ -84,4 +97,51 @@ def passive_mods(sid, level):
     if not sk or sk['type'] != 'passive':
         return {}
     return {k: scale_int(v, level) for k, v in sk['mods'].items()}
+
+
+def describe_skill(sid, level=1, range_bonus=0):
+    """技能在当前等级下的效果描述 (数值随等级换算)。"""
+    sk = SKILLS.get(sid)
+    if not sk:
+        return ''
+    if sk['type'] == 'passive':
+        mods = passive_mods(sid, level)
+        parts = [describe_mods({k: v}) for k, v in mods.items()
+                 if v and k not in _HIDDEN_MOD_KEYS]
+        if sk.get('extra'):
+            parts.append(sk['extra'])
+        return ', '.join(parts) or sk.get('desc', '')
+
+    parts = []
+    if sk.get('mult'):
+        parts.append(f'伤害 {int(round(scale_mult(sk["mult"], level) * 100))}%')
+    if sk.get('bonus'):
+        parts.append(f'额外 +{scale_int(sk["bonus"], level)}')
+    if sk.get('hits', 1) > 1:
+        parts.append(f'{sk["hits"]} 段攻击')
+    if sk.get('def_scale'):
+        parts.append(f'附加 {sk["def_scale"] * 100}% 防御伤害')
+    if sk.get('heal_pct'):
+        parts.append(f'回复 {scale_int(sk["heal_pct"], level)}% 最大生命')
+    if sk.get('heal'):
+        parts.append(f'回复 {scale_int(sk["heal"], level)} 点生命')
+    if sk.get('drain'):
+        parts.append(f'吸血 {sk["drain"]}%')
+    if sk.get('stun'):
+        parts.append(f'眩晕 {sk["stun"]} 回合')
+    if sk.get('dot'):
+        turns, dmg = scale_dot(sk['dot'], level)
+        parts.append(f'持续伤害 {turns} 回合 (每回合 {dmg})')
+    for k, v, turns in scale_buffs(sk.get('buffs', ()), level):
+        parts.append(f'{MOD_LABELS.get(k, k)} +{v}% {turns} 回合')
+    kind = sk.get('kind')
+    if sk.get('range'):
+        parts.append(f'射程 {sk["range"] + range_bonus}')
+    if kind == 'nova':
+        parts.append(f'半径 {sk.get("radius", 1)} 格')
+    if kind == 'multi':
+        parts.append(f'最多 {sk.get("count", 3)} 个目标')
+    target = TARGET_LABELS.get(kind)
+    prefix = f'{target}: ' if target else ''
+    return prefix + ', '.join(parts) if parts else sk.get('desc', '')
 

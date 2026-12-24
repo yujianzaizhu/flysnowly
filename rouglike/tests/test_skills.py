@@ -31,7 +31,7 @@ class SkillTest(unittest.TestCase):
         g._learn_skill('fireball')
         mp0, hp0 = g.player.mp, g.monsters[0].hp
         g.step('1')
-        self.assertEqual(g.player.mp, mp0 - 10)
+        self.assertEqual(g.player.mp, mp0 - 8)     # ??? 8 ??
         self.assertLess(g.monsters[0].hp, hp0)
 
         g.monsters = []
@@ -71,12 +71,12 @@ class SkillTest(unittest.TestCase):
         g._learn_skill('poison_blade')
         g.step('1')
         m = g.monsters[0]
-        self.assertEqual(m.dot_dmg, 6)
+        self.assertEqual(m.dot_dmg, 8)
         self.assertGreater(m.dot_turns, 0)
         hp_after_cast = m.hp
         g.step('w')
         g.step('s')
-        self.assertLessEqual(m.hp, hp_after_cast - 12)
+        self.assertLessEqual(m.hp, hp_after_cast - 16)   # 2 回合 × 8 伤害
 
     def test_frost_nova_stuns_for_one_enemy_turn(self):
         g = Game(seed=3)

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """等级成长、转职、技能学习与升级规则。"""
 
-from ..config import MAX_SKILL_LEVELS, PROMOTION_LEVELS, SKILL_REROLL_BASE
-from ..data.classes import BASE_CLASSES, CLASSES
-from ..data.skills import SKILLS
+from ..config import (HEART_LEVEL_STEP, MAX_SKILL_LEVELS, PROMOTION_LEVELS, SKILL_REROLL_BASE)
+from ..data.classes import BASE_CLASSES, CLASS_LINEAGE, CLASSES
+from ..data.skills import HEART_BY_LINEAGE, SKILLS
 from .skills import passive_mods
 
 # 关键等级 (转职) 的属性奖励
@@ -60,6 +60,49 @@ def apply_normal_level_up(player, rng):
 
 def skill_level(player, sid):
     return player.skill_levels.get(sid, 1)
+
+
+def skill_slots_used(player):
+    """已占用的技能栏位数 (职业本命被动不占技能栏)。"""
+    return sum(1 for sid in player.skills if SKILLS[sid].get('cat') != 'heart')
+
+
+def heart_skill_for_class(class_id):
+    """该职业所属系别的本命被动技能 id。"""
+    return HEART_BY_LINEAGE.get(CLASS_LINEAGE.get(class_id))
+
+
+def heart_skill(player):
+    """玩家已拥有的职业本命被动技能 id (没有则返回 None)。"""
+    for sid in player.skills:
+        if SKILLS[sid].get('cat') == 'heart':
+            return sid
+    return None
+
+
+def grant_heart_skill(player, class_id):
+    """转职后自动获得本命被动 (不占技能栏); 返回 (sid, 技能) 或 (None, None)。"""
+    sid = heart_skill_for_class(class_id)
+    if not sid or sid in player.skills:
+        return None, None
+    learn_skill(player, sid)
+    return sid, SKILLS[sid]
+
+
+def upgrade_heart_skill(player):
+    """每 HEART_LEVEL_STEP 级自动升 1 级本命被动; 返回 (技能, 新等级) 或 None。"""
+    sid = heart_skill(player)
+    if not sid:
+        return None
+    result, sk = upgrade_skill(player, sid)
+    if result != 'upgraded':
+        return None
+    return sk, skill_level(player, sid)
+
+
+def is_heart_level(lvl):
+    """该等级是否触发本命被动自动升级 (5 级首次获得, 之后每 5 级 +1)。"""
+    return lvl > PROMOTION_LEVELS[0] and lvl % HEART_LEVEL_STEP == 0
 
 
 def max_skill_level(sid):

@@ -7,13 +7,15 @@
 
 import unicodedata
 
-from ..config import (BESTIARY_PAGE_SIZE, LOG_LINES, MAP_H, MAP_W, MAX_DEPTH, SKILL_CAT_LABELS,
+from ..config import (AUTHOR_SIGNATURE, BAG_CAPACITY, BESTIARY_PAGE_SIZE, HAZARD, LEADERBOARD_SIZE,
+                      LOG_LINES, MAP_H, MAP_W, MAX_DEPTH, MAX_SKILLS, POTION_STACK, SKILL_CAT_LABELS,
                       STAIRS, WALL)
 from ..data.classes import CLASSES
-from ..data.equipment import SLOTS
+from ..data.equipment import SETS, SLOT_LABELS, SLOTS
 from ..data.monsters import display_color
 from ..data.skills import SKILLS
-from ..systems import equipment as equip_sys, progression, shop as shop_sys
+from ..systems import (equipment as equip_sys, leaderboard as board_sys, progression,
+                       skills as skill_sys, shop as shop_sys)
 from .terminal import c
 from .text import clip_text, display_width, strip_ansi, wrap_text
 
@@ -130,14 +132,17 @@ def _build_map_lines(game):
                 it = item_at[pos]
                 sym, color = ITEM_STYLE[it.kind]
                 row.append(c(sym, color, bold=True))
-            elif visible and game.merchant and pos == game.merchant:
+            elif game.merchant and pos == game.merchant and (visible or game.merchant_seen):
                 row.append(c('&', 'bright_yellow', bold=True))
             else:
                 tile = game.grid[y][x]
                 if tile == WALL:
                     row.append(c('#', 'bright_blue', bold=True) if visible else c('#', 'gray'))
                 elif tile == STAIRS:
-                    row.append(c('>', 'bright_yellow', bold=True) if visible else c('>', 'gray'))
+                    # 楼梯与商店一样: 探索过就常亮
+                    row.append(c('>', 'bright_yellow', bold=True))
+                elif tile == HAZARD:
+                    row.append(c('~', 'bright_green', bold=True) if visible else c('~', 'gray'))
                 else:
                     row.append(c('.', 'bright_white') if visible else c('.', 'gray'))
         rows.append(c('|', 'gray') + ''.join(row) + c('|', 'gray'))
@@ -226,10 +231,81 @@ def _shop_overlay_lines(ov, gold, depth):
                            + c(f'   {item["price"]} 金币', 'yellow', bold=True))
             content.extend(_panel_text(item['desc'], 'gray', width=MAP_W - 4, indent='      '))
     cost = shop_sys.refresh_cost(depth, ov['refreshes'])
-    content.append(c(f'  u. 铸造升级  r. 刷新({cost}金)  q. 离开', 'bright_white'))
+    content.append(c(f'  u. 铸造升级  s. 出售背包装备  r. 刷新({cost}金)  q. 离开', 'bright_white'))
     if ov.get('note'):
         content.extend(_panel_text(ov['note'], 'bright_green', width=MAP_W - 4, indent='  '))
-    return _paged_panel(content, ov, footer_key='数字键购买 u 铸造 r 刷新 q 离开')
+    return _paged_panel(content, ov, footer_key='数字键购买 u 铸造 s 出售 r 刷新 q 离开')
+
+
+def _compare_overlay_lines(ov, player):
+    p = player
+    item = ov['item']
+    old = ov['old']
+    source = ov['source']
+    slot_label = SLOT_LABELS.get(item['slot'], item['slot'])
+    if source == 'shop' and ov.get('stock'):
+        src_txt = f'商店 {ov["stock"]["price"]} 金币'
+    else:
+        src_txt = {'pickup': '地图掉落', 'bag': '背包装备'}.get(source, source)
+    content = [
+        c(f'* 装备对比 ({slot_label})  [来源: {src_txt}]', 'bright_yellow', bold=True),
+        c(f'  新: {equip_sys.full_name(item)}', 'bright_cyan', bold=True),
+    ]
+    content.extend(_panel_text(equip_sys.mods_text(item), 'gray', width=MAP_W - 4, indent='      '))
+    diff_text = equip_sys.compare_text(item, old)
+    content.extend(_panel_text('  属性变化: ' + diff_text, 'bright_white', width=MAP_W - 4, indent='  '))
+    if old is not None:
+        content.append(c(f'  当前: {equip_sys.full_name(old)}', 'bright_white'))
+        content.extend(_panel_text(equip_sys.mods_text(old), 'gray', width=MAP_W - 4, indent='      '))
+    content.append(c(f'  背包占用 {p.bag_slots_used()}/{BAG_CAPACITY}', 'gray'))
+    if source == 'bag':
+        content.append(c('  1. 装备它 (换下的放回背包)', 'bright_green'))
+        content.append(c('  x. 丢弃          q. 返回背包', 'bright_white'))
+    else:
+        content.append(c('  1. 换上 (换下的放入背包)', 'bright_green'))
+        content.append(c('  2. 不换 (新装备放入背包)', 'bright_white'))
+        content.append(c('  3. 换上并卖出换下的装备', 'yellow'))
+        content.append(c('  q. 取消购买' if source == 'shop' else '  q. 丢弃新装备', 'gray'))
+    if ov.get('note'):
+        content.extend(_panel_text(ov['note'], 'bright_red', width=MAP_W - 4, indent='  '))
+    return _paged_panel(content, ov, footer_key='请按键选择')
+
+
+def _bag_overlay_lines(ov, player):
+    p = player
+    content = [c(f'* 背包 {p.bag_slots_used()}/{BAG_CAPACITY}   (数字键选择装备, i/q 关闭)',
+                 'bright_yellow', bold=True)]
+    stacks = p.bag_stacks()
+    if stacks:
+        txt = ', '.join(f'{s["label"]} {s["count"]}/{POTION_STACK}' for s in stacks)
+        content.extend(_panel_text('药水: ' + txt, 'bright_magenta', width=MAP_W - 4, indent='  '))
+    if p.bag_items:
+        content.append(c('  装备 (数字键查看对比 / 装备 / 丢弃):', 'bright_white'))
+        for i, item in enumerate(p.bag_items, 1):
+            name = equip_sys.full_name(item)
+            sid = equip_sys.set_of(item)
+            if sid:
+                name += f' 〔{SETS[sid]["name"]}套〕'
+            content.extend(_panel_text(f'{i}. {name}', 'bright_cyan', width=MAP_W - 4, indent='  '))
+    else:
+        content.append(c('  背包里没有装备。', 'gray'))
+    if ov.get('note'):
+        content.extend(_panel_text(ov['note'], 'bright_green', width=MAP_W - 4, indent='  '))
+    return _paged_panel(content, ov, footer_key='数字键选择 q 关闭')
+
+
+def _sell_overlay_lines(ov, player):
+    p = player
+    content = [c(f'* 出售背包装备 (半价回收)   金币: {p.gold}', 'bright_yellow', bold=True)]
+    if not p.bag_items:
+        content.append(c('  背包里没有可以出售的装备。', 'gray'))
+    for i, item in enumerate(p.bag_items, 1):
+        content.append(c(f'  {i}. {equip_sys.full_name(item)}', 'bright_cyan', bold=True)
+                       + c(f'  卖出 {equip_sys.sell_value(item)} 金币', 'yellow'))
+    content.append(c('  q. 返回商店', 'bright_white'))
+    if ov.get('note'):
+        content.extend(_panel_text(ov['note'], 'bright_green', width=MAP_W - 4, indent='  '))
+    return _paged_panel(content, ov, footer_key='数字键出售 q 返回')
 
 
 def _forge_overlay_lines(ov, gold, depth):
@@ -247,52 +323,105 @@ def _forge_overlay_lines(ov, gold, depth):
     return _paged_panel(content, ov, footer_key='数字键铸造 q 返回')
 
 
-def _skill_summary(p):
-    """角色面板中的技能列表 (名称 + 分类 + 等级/上限, 主动技能标注法力消耗)。"""
-    parts = []
-    for sid in p.skills:
-        sk = SKILLS[sid]
-        cat = SKILL_CAT_LABELS.get(sk.get('cat', 'class'), '专属')
-        lvl = progression.skill_level(p, sid)
-        top = progression.max_skill_level(sid)
-        if sk['type'] == 'active':
-            parts.append(f'{sk["name"]}({cat}{lvl}/{top} 法力{sk["cost"]})')
-        else:
-            parts.append(f'{sk["name"]}({cat}{lvl}/{top})')
-    return parts
+def _pack_blocks(blocks, height):
+    """把内容块按行排入页面; new_page=True 的块强制从新的一页开始。"""
+    pages, cur = [], []
+    for block, new_page in blocks:
+        if new_page and cur:
+            pages.append(cur)
+            cur = []
+        for line in block:
+            if len(cur) >= height:
+                pages.append(cur)
+                cur = []
+            cur.append(line)
+    if cur or not pages:
+        pages.append(cur)
+    return pages
 
 
-def _character_content(game):
+def _skill_block_lines(p, sid):
+    """角色面板中单个技能: 标题行 (等级/分类/法力) + 当前等级效果说明。"""
+    sk = SKILLS[sid]
+    cat = sk.get('cat', 'class')
+    cat_label = SKILL_CAT_LABELS.get(cat, '专属')
+    lvl = progression.skill_level(p, sid)
+    top = progression.max_skill_level(sid)
+    if sk['type'] == 'active':
+        color, head = 'bright_cyan', f'  [主动] {sk["name"]} Lv.{lvl}/{top} (法力 {sk["cost"]})'
+    elif cat == 'heart':
+        color, head = 'bright_magenta', f'  [{cat_label}] {sk["name"]} Lv.{lvl}/{top}'
+    else:
+        color, head = 'bright_green', f'  [被动] {sk["name"]} Lv.{lvl}/{top}'
+    lines = [c(head, color, bold=True)]
+    effect = skill_sys.describe_skill(sid, lvl, range_bonus=p.mod('skill_range'))
+    color2 = 'bright_magenta' if cat == 'heart' else 'white'
+    lines.extend(_panel_text(effect, color2, width=MAP_W - 4, indent='      '))
+    return lines
+
+
+def _character_attributes_lines(game):
     p = game.player
     cls_name = CLASSES[p.cls]['name'] if p.cls else '流浪者'
-    content = [
+    return [
         c(f'* 人物属性  Lv.{p.lvl} {cls_name}   (a/d 翻页 c/q 返回)', 'bright_yellow', bold=True),
         '  ' + _bar_line(p, width=14),
         c(f'  攻 {p.atk}  防 {p.df}  暴击 {p.mod("crit")}%  暴伤 +{p.mod("crit_mult")}%', 'bright_white'),
-        c(f'  闪避 {p.mod("dodge")}%  减伤 {p.mod("dmg_reduce")}%  法伤 {p.mod("spell_pct")}%', 'bright_white'),
-        c(f'  经验 {p.exp}/{p.exp_next}  击杀 {p.kills}  金币 {p.gold}  药水 {p.potions}  '
-          f'蓝药 {p.mana_potions}', 'bright_white'),
+        c(f'  闪避 {p.mod("dodge")}%  减伤 {p.mod("dmg_reduce")}%  法伤 {p.mod("spell_pct")}%  '
+          f'法暴 {p.mod("spell_crit")}%', 'bright_white'),
+        c(f'  经验 {p.exp}/{p.exp_next}  击杀 {p.kills}  金币 {p.gold}', 'bright_white'),
+        c(f'  背包 {p.bag_slots_used()}/{BAG_CAPACITY}: 治疗药水 {p.potions}/{POTION_STACK}  '
+          f'法力药水 {p.mana_potions}/{POTION_STACK}', 'bright_white'),
     ]
-    if p.skills:
-        for line in _wrap_items('技能: ', _skill_summary(p), MAP_W - 4, indent='  ', cont_indent='    '):
-            content.append(c(line, 'bright_green'))
-    else:
-        content.append(c('  技能: 升到 5 级后转职学习技能', 'gray'))
-    content.append(c('  装备:', 'bright_white', bold=True))
+
+
+def _character_skill_lines(game):
+    p = game.player
+    if not p.skills:
+        return [c('  技能: 升到 5 级后转职学习技能', 'gray')]
+    lines = [c(f'  技能 ({progression.skill_slots_used(p)}/{MAX_SKILLS}) 当前等级效果:', 'bright_white',
+               bold=True)]
+    for sid in p.skills:
+        lines.extend(_skill_block_lines(p, sid))
+    return lines
+
+
+def _character_equipment_lines(game):
+    p = game.player
+    lines = [c('  装备 (第 2 页起, a/d 翻页):', 'bright_white', bold=True)]
     for slot, label in SLOTS:
         item = p.equipment.get(slot)
         if item is None:
-            content.append(c(f'    {label}: (空)', 'gray'))
+            lines.append(c(f'    {label}: (空)', 'gray'))
         else:
             mods = equip_sys.mods_text(item).split(', ')
             for line in _wrap_items(f'{label}: {equip_sys.full_name(item)} - ', mods, MAP_W - 4,
                                     indent='    ', cont_indent='      '):
-                content.append(c(line, 'bright_cyan'))
-    return content
+                lines.append(c(line, 'bright_cyan'))
+    set_lines = equip_sys.set_summary_lines(p)
+    if set_lines:
+        lines.append(c('  套装:', 'bright_white', bold=True))
+        for text, color in set_lines:
+            lines.extend(_panel_text(text, color, width=MAP_W - 4, indent='    '))
+    return lines
 
 
 def _character_overlay_lines(game):
-    return _paged_panel(_character_content(game), game.overlay)
+    ov = game.overlay
+    height = MAP_H - 1
+    blocks = [
+        (_character_attributes_lines(game) + _character_skill_lines(game), False),
+        (_character_equipment_lines(game), True),
+    ]
+    pages = _pack_blocks(blocks, height)
+    total = len(pages)
+    page = ov.get('page', 0) % total
+    ov['pages'] = total
+    ov['page'] = page
+    body = list(pages[page])
+    if total > 1:
+        body.append(c(f'-- 第 {page + 1}/{total} 页  a/d 翻页 c/q 返回 --', 'gray'))
+    return _panel_lines(body)
 
 
 def _bestiary_entry_lines(e):
@@ -302,8 +431,15 @@ def _bestiary_entry_lines(e):
     lines = [c(e['sym'] + ' ', e['color'], bold=True) + c('  ' + wrapped[0], 'bright_white', bold=True)]
     for extra in wrapped[1:]:
         lines.append(c('      ' + extra, 'bright_white', bold=True))
-    skill_txt = '技能: ' + (' '.join(e['skills']) if e['skills'] else '无')
-    lines.extend(_panel_text(skill_txt, 'gray', width=MAP_W - 4, indent='    '))
+    if not e['skills']:
+        lines.extend(_panel_text('技能: 无', 'gray', width=MAP_W - 4, indent='    '))
+    for i, sk in enumerate(e['skills']):
+        head = ('技能: ' if i == 0 else '      ')
+        if isinstance(sk, dict):
+            text = f'{head}{sk["name"]}({sk["type"]}) - {sk["desc"]}'
+        else:  # 兼容旧格式 (仅技能名)
+            text = head + str(sk)
+        lines.extend(_panel_text(text, 'gray', width=MAP_W - 4, indent='    '))
     drop_txt = f'掉落种族技能: {e["drop"]}' if e['drop'] else '无掉落技能'
     if e['desc']:
         drop_txt += f' · {e["desc"]}'
@@ -351,6 +487,12 @@ def _build_overlay_lines(game):
         return _character_overlay_lines(game)
     if ov['type'] == 'bestiary':
         return _bestiary_overlay_lines(game)
+    if ov['type'] == 'compare':
+        return _compare_overlay_lines(ov, game.player)
+    if ov['type'] == 'bag':
+        return _bag_overlay_lines(ov, game.player)
+    if ov['type'] == 'sell':
+        return _sell_overlay_lines(ov, game.player)
     return _shop_overlay_lines(ov, game.player.gold, game.depth)
 
 
@@ -368,8 +510,8 @@ def _status_lines(game):
         c(f'防 {p.df}', 'bright_white'),
         c(f'经验 {p.exp}/{p.exp_next}', 'bright_magenta'),
         c(f'金币 {p.gold}', 'yellow'),
-        c(f'药水 {p.potions}', 'bright_green' if p.potions > 0 else 'gray'),
-        c(f'蓝药 {p.mana_potions}', 'bright_blue' if p.mana_potions > 0 else 'gray'),
+        c(f'药水 {p.potions}/{POTION_STACK}', 'bright_green' if p.potions > 0 else 'gray'),
+        c(f'蓝药 {p.mana_potions}/{POTION_STACK}', 'bright_blue' if p.mana_potions > 0 else 'gray'),
     ])
     return line1, line2, cls_name
 
@@ -425,8 +567,62 @@ def _skill_lines(game):
     return _wrap_colored_items(items, MAP_W + 16)
 
 
-def render_screen(game, end=None):
-    """渲染完整游戏画面; end 为 'won' / 'dead' 时附加结算信息。"""
+def _monster_hp_lines(game):
+    """狂猎之心: 视野内怪物的血条列表 (未拥有该职业技能时不显示)。"""
+    p = game.player
+    if not p.mod('see_monster_hp'):
+        return []
+    vis = sorted((m for m in game.monsters if (m.x, m.y) in game.visible),
+                 key=lambda m: max(abs(m.x - p.x), abs(m.y - p.y)))
+    if not vis:
+        return []
+    items = []
+    for m in vis:
+        color = display_color(m.grade, m.kind, m.color)
+        items.append((f'{m.name} [{_bar(m.hp, m.max_hp, 8)}] {m.hp}/{m.max_hp}  ', color, False))
+    return _wrap_colored_items(items, MAP_W + 16)
+
+
+def _win_lines(game, prompt=None, entry=None, leaderboard=None):
+    """通关结算: 成绩 + 积分 + 署名 (输入/展示) + 积分排行榜 + 作者署名。"""
+    p = game.player
+    cls_name = CLASSES[p.cls]['name'] if p.cls else '流浪者'
+    score = entry['score'] if entry else board_sys.compute_score(p, game.depth)
+    out = [
+        '',
+        c('  ' + '=' * 46, 'bright_yellow'),
+        c('    你击败了魔王, 赢得了胜利!', 'bright_yellow', bold=True),
+        c('  ' + '=' * 46, 'bright_yellow'),
+        c(f'  最终成绩: 等级 {p.lvl} {cls_name}  击杀 {p.kills}  金币 {p.gold}  '
+          f'深度 {game.depth}/{MAX_DEPTH}', 'bright_white'),
+        c(f'  通关积分: {score}', 'bright_cyan', bold=True),
+    ]
+    if prompt is not None:
+        out.append('')
+        out.append(c('  请输入你的署名 (回车确认, 留空 = 无名冒险者):', 'bright_yellow'))
+        out.append(c(f'  署名: {prompt}_', 'bright_white', bold=True))
+        out.append(' ' + c('直接输入名字后按回车; 退格键删除最后一个字', 'gray'))
+        return out
+    if entry:
+        rank = f' (排行榜第 {entry["rank"]} 名)' if entry.get('rank') else ''
+        out.append(c(f'  通关署名: {entry["name"]}{rank}', 'bright_yellow', bold=True))
+    if leaderboard:
+        out.append(c('  ---- 积分排行榜 ----', 'bright_yellow', bold=True))
+        for i, e in enumerate(leaderboard[:LEADERBOARD_SIZE], 1):
+            row = (f'  {i}. {e.get("name", "无名冒险者")}  {e.get("score", 0)} 分  '
+                   f'Lv.{e.get("lvl", 0)} {e.get("cls", "")}  击杀 {e.get("kills", 0)}  {e.get("date", "")}')
+            out.append(c(row, 'bright_green' if e is entry else 'bright_white'))
+    out.append(c(f'  游戏署名: {AUTHOR_SIGNATURE}', 'gray'))
+    out.append(' ' + c('按 r 重新开始, 按 q 退出', 'bright_green'))
+    return out
+
+
+def render_screen(game, end=None, prompt=None, entry=None, leaderboard=None):
+    """渲染完整游戏画面。
+
+    end 为 'won' / 'dead' 时附加结算信息; 通关时可用 prompt 显示署名输入,
+    或用 entry + leaderboard 显示署名与积分排行榜 (失败不显示排行榜与署名)。
+    """
     p = game.player
     out = []
     line1, line2, cls_name = _status_lines(game)
@@ -446,20 +642,17 @@ def render_screen(game, end=None):
         else:
             out.append('')
 
+    out.extend(_monster_hp_lines(game))
     out.extend(_skill_lines(game))
-    out.append(' ' + c('WASD 移动 1-5 技能 p/m 药水 > 下楼 & 商人 c 属性 b 图鉴 q 退出', 'gray'))
+    out.append(' ' + c('WASD 移动 1-5 技能 p/m 药水 > 下楼 & 商人 c 属性 b 图鉴 i 背包 q 退出', 'gray'))
 
     if end == 'won':
-        out.append('')
-        out.append(c('  ' + '=' * 46, 'bright_yellow'))
-        out.append(c('    你击败了魔王, 赢得了胜利!', 'bright_yellow', bold=True))
-        out.append(c('  ' + '=' * 46, 'bright_yellow'))
+        out.extend(_win_lines(game, prompt=prompt, entry=entry, leaderboard=leaderboard))
     elif end == 'dead':
         out.append('')
         out.append(c('  ' + '=' * 46, 'bright_red'))
         out.append(c(f'    你倒在了地牢第 {game.depth} 层……', 'bright_red', bold=True))
         out.append(c('  ' + '=' * 46, 'bright_red'))
-    if end in ('won', 'dead'):
         out.append(c(f'  最终成绩: 等级 {p.lvl} {cls_name}  击杀 {p.kills}  金币 {p.gold}  深度 {game.depth}/{MAX_DEPTH}', 'bright_white'))
         out.append(' ' + c('按 r 重新开始, 按 q 退出', 'bright_green'))
     return '\n'.join(out)
@@ -476,16 +669,19 @@ def render_title():
         '  移动: WASD / 方向键 / hjkl   (朝怪物移动 = 攻击)',
         '  技能: 1-5                   药水: p 治疗药水 / m 法力药水',
         '  商店: 撞向地牢商人 (&)       下楼: > 或 Enter',
-        '  属性: c   怪物图鉴: b   退出: q',
+        '  属性: c   怪物图鉴: b   背包: i   退出: q',
         '',
-        '  装备: 6 个部位各 1 件; 等阶(白银/黄金/史诗/传说/神器)定词缀条数,',
-        '        品质(普通/优良/卓越/完美/绝世)定数值; 史诗+可在商店铸造升级',
+        '  装备: 6 个部位各 1 件; 等阶决定词缀条数, 品质决定数值; 史诗+可铸造升级',
+        '        换装前会与当前装备对比; 不换的装备进背包, 多余的丢弃或在商店出售(半价)',
+        '        套装(炎龙/磐石/疾风/奥术/夜影): 集齐 2/4/5 件触发额外属性与特殊效果',
         '  升级: 5/10/15 级转职; 技能分 通用/专属/隐藏/种族, 可升级强化',
-        '  怪物: 难度逐层指数上升; 3/6/9 层有道中 boss, 3 层后有隐藏 boss',
+        '  职业: 5 级转职自动获得本命被动(战士/游侠/法师), 每 5 级自动升 1 级',
+        '  背包: 10 格 (每种药水占 1 格, 每格最多 10 个, 每件装备占 1 格)',
+        '  怪物: 高层怪物射程/视野更强, 会削弱/永久吸取属性/多条命/亡语/酸液地形',
         '',
-        '  图例: @ 你  & 商人  > 楼梯   r/b/g/x/s/o/G/w/T/d 怪物  C/L/W/P/D Boss',
+        '  图例: @ 你  & 商人  > 楼梯(探索后常亮)  ~ 酸液   r/b/g/x/s/o/G/w/T/d 怪物',
         '        怪物颜色代表难度: 本色=普通 亮青=精英 亮黄=头领 亮红=领主/Boss 亮紫=隐藏Boss',
-        '        ! 药水  ? 法力药水  $ 金币  / 装备',
+        '        ! 药水  ? 法力药水  $ 金币  / 装备  C/L/W/P/D Boss',
         '',
         '  ' + c('按任意键开始 (q 退出)', 'bright_green'),
     ]

@@ -64,13 +64,16 @@ class ProgressionTest(unittest.TestCase):
 
         g.step('1')
         self.assertIsNone(g.overlay)
-        self.assertEqual(len(p.skills), 1)
+        from game.systems import progression
+        # 转职额外自动获得职业技能被动 (不占技能栏): 1 个技能栏位 + 不屈之心
+        self.assertEqual(progression.skill_slots_used(p), 1)
+        self.assertIn('heart_warrior', p.skills)
 
     def test_passive_skill_mods_applied(self):
         g = Game(seed=2)
         g._learn_skill('toughness')
         p = g.player
-        self.assertEqual(p.mods['hp_pct'], 25)
+        self.assertEqual(p.mods['hp_pct'], 16)
         self.assertEqual(p.mods['df'], 2)
 
     def test_promotion_ladder_5_10_15(self):
@@ -88,7 +91,8 @@ class ProgressionTest(unittest.TestCase):
         self.assertEqual(p.cls, 'berserker')
         self.assertEqual(g.overlay['type'], 'skill')
         g.step('1')
-        self.assertEqual(len(p.skills), 2)
+        from game.systems import progression
+        self.assertEqual(progression.skill_slots_used(p), 2)   # 职业技能不占技能栏
 
         # 15 级: 单分支自动晋升, 直接进入技能选择
         _level_player_to(g, 15)
@@ -96,7 +100,7 @@ class ProgressionTest(unittest.TestCase):
         self.assertEqual(p.cls, 'wargod')
         self.assertEqual(g.overlay['type'], 'skill')
         g.step('1')
-        self.assertEqual(len(p.skills), 3)
+        self.assertEqual(progression.skill_slots_used(p), 3)
         self.assertIsNone(g.overlay)
 
     def test_key_level_stats(self):
@@ -126,14 +130,14 @@ class ProgressionTest(unittest.TestCase):
         from game.systems import progression
         g = Game(seed=4)
         p = g.player
-        g._learn_skill('toughness')   # 被动: hp_pct 25, df 2
+        g._learn_skill('toughness')   # 被动: hp_pct 16, df 2
         self.assertEqual(progression.skill_level(p, 'toughness'), 1)
         self.assertEqual(p.mods['df'], 2)
         result, _ = progression.learn_skill(p, 'toughness')  # 已拥有 → 升级
         self.assertEqual(result, 'upgraded')
         self.assertEqual(progression.skill_level(p, 'toughness'), 2)
-        # 2 级: df 2 * 1.15 → 2 (round 2.3), hp_pct 25 * 1.15 = 29
-        self.assertEqual(p.mods['hp_pct'], 29)
+        # 2 级: df 2 * 1.15 → 2 (round 2.3), hp_pct 16 * 1.15 = 18
+        self.assertEqual(p.mods['hp_pct'], 18)
         for _ in range(10):
             progression.upgrade_skill(p, 'toughness')
         self.assertEqual(progression.skill_level(p, 'toughness'), 5)  # 专属技能上限 5 级
@@ -147,6 +151,208 @@ class ProgressionTest(unittest.TestCase):
         for _ in range(5):
             progression.upgrade_skill(g.player, 'g_sharp')
         self.assertEqual(progression.skill_level(g.player, 'g_sharp'), 3)
+
+
+class HeartSkillTest(unittest.TestCase):
+    """5 级转职自动获得职业技能被动, 之后每 5 级自动升级。"""
+
+    def _promote(self, g, pick):
+        """升到 5 级并选择第 pick 个基础职业 (1 战士 / 2 法师 / 3 游侠), 关闭技能选择。"""
+        p = g.player
+        p.lvl = 4
+        p.exp_next = exp_for_level(4)
+        p.exp = p.exp_next - 1
+        g._gain_exp(1)
+        g.step(str(pick))
+        g.step('1')
+
+    def test_heart_granted_by_lineage(self):
+        for pick, expected in ((1, 'heart_warrior'), (2, 'heart_mage'), (3, 'heart_ranger')):
+            g = Game(seed=2)
+            self._promote(g, pick)
+            p = g.player
+            self.assertIn(expected, p.skills)
+            self.assertEqual(SKILLS[expected]['cat'], 'heart')
+            self.assertEqual(SKILLS[expected]['name'], {'heart_warrior': '不屈之心',
+                                                        'heart_mage': '求知之心',
+                                                        'heart_ranger': '狂猎之心'}[expected])
+
+    def test_heart_levels_up_every_five_levels(self):
+        from game.systems import progression
+        g = Game(seed=2)
+        self._promote(g, 1)
+        p = g.player
+        self.assertEqual(progression.skill_level(p, 'heart_warrior'), 1)
+        _level_player_to(g, 10)
+        self.assertEqual(progression.skill_level(p, 'heart_warrior'), 2)
+        _level_player_to(g, 15)
+        self.assertEqual(progression.skill_level(p, 'heart_warrior'), 3)
+        # 高等级时封顶 5 级
+        for lvl in (20, 25, 30):
+            _level_player_to(g, lvl)
+        self.assertEqual(progression.skill_level(p, 'heart_warrior'), 5)
+
+    def test_heart_does_not_use_skill_slots_or_shop_upgrade(self):
+        from game.systems import progression
+        g = Game(seed=2)
+        self._promote(g, 1)
+        p = g.player
+        self.assertEqual(progression.skill_slots_used(p), 1)
+        from game.systems import shop as shop_sys
+        reason = shop_sys.purchase_block_reason(
+            p, {'kind': 'skill_upgrade', 'sid': 'heart_warrior', 'name': '升级', 'price': 1})
+        self.assertIn('自动升级', reason)
+
+    def test_warrior_heart_bonuses_and_stun(self):
+        import random
+        from game.core.entities import Monster
+        g = Game(seed=2)
+        base = (g.player.base_atk, g.player.base_df, g.player.base_max_hp)
+        self._promote(g, 1)
+        p = g.player
+        self.assertGreater(p.atk, base[0])
+        self.assertGreater(p.df, base[1])
+        self.assertGreater(p.max_hp, base[2])
+        self.assertEqual(p.mod('dodge'), 10)
+        self.assertEqual(p.mod('crit_mult'), 10)
+        self.assertEqual(p.mod('stun_chance'), 5)
+        self.assertEqual(p.mod('atk_pct'), 10)
+        self.assertEqual(p.mod('hp_pct'), 10)
+        self.assertEqual(p.mod('df_pct'), 10)
+
+        rng = random.Random(0)
+        dummy = Monster(11, 10, '木桩', 'o', 'yellow', 10 ** 6, 10 ** 6, 1, 0, 1)
+        g.monsters = [dummy]
+        g.rng = rng
+        stunned = False
+        for _ in range(1000):
+            g._strike_monster(dummy)
+            if dummy.stun > 0:
+                stunned = True
+                break
+        self.assertTrue(stunned)
+
+    def test_mage_heart_mp_on_kill_and_range(self):
+        from game.core.entities import Monster
+        g = Game(seed=2)
+        self._promote(g, 2)
+        p = g.player
+        self.assertEqual(p.mod('mp_pct'), 10)
+        self.assertGreaterEqual(p.mod('spell_pct'), 10)
+        self.assertEqual(p.mod('spell_crit'), 10)
+        self.assertEqual(p.mod('skill_range'), 1)
+        self.assertEqual(p.mod('fov_pct'), 100)
+        p.mp = 0
+        target = Monster(11, 10, '木桩', 'o', 'yellow', 1, 1, 1, 0, 5, gold=1)
+        g.monsters = [target]
+        g._on_monster_killed(target)
+        self.assertEqual(p.mp, 1)   # 击杀回蓝 (微量)
+        self.assertIn('法力', g.messages[-1][0])
+
+    def test_spell_crit_applies_to_spells_only(self):
+        from game.core.entities import Monster
+        g = Game(seed=2)
+        self._promote(g, 2)
+        p = g.player
+        p.mods['crit'] = 0
+        p.mods['spell_crit'] = 100
+        dummy = Monster(11, 10, '木桩', 'o', 'yellow', 10 ** 6, 10 ** 6, 1, 0, 1)
+        g.monsters = [dummy]
+        _, crit_spell, _, _ = g._strike_monster(dummy, spell=True)
+        _, crit_phys, _, _ = g._strike_monster(dummy, spell=False)
+        self.assertTrue(crit_spell)
+        self.assertFalse(crit_phys)
+
+    def test_heart_skill_range_extends_nearest_skill(self):
+        from game.core.entities import Monster
+        for pick, sid, heart, dist in ((2, 'fireball', 'heart_mage', 6), (3, 'snipe', 'heart_ranger', 7)):
+            g = Game(seed=3)
+            self._promote(g, pick)
+            p = g.player
+            p.mp = 50
+            # 目标位于普通射程之外 1 格: 有射程 +1 才能打到
+            target = Monster(p.x + dist, p.y, '木桩', 'o', 'yellow', 100, 100, 1, 0, 1)
+            g.monsters = [target]
+            g.visible = {(target.x, target.y), (p.x, p.y)}
+            hp0 = target.hp
+            g._cast_skill(sid)
+            self.assertLess(target.hp, hp0, heart)
+            g.player.skills.remove(heart)
+            g.player.skill_levels.pop(heart, None)
+            g.player.mods['skill_range'] = 0
+            g.monsters = [Monster(p.x + dist, p.y, '木桩', 'o', 'yellow', 100, 100, 1, 0, 1)]
+            g.visible = {(p.x + dist, p.y), (p.x, p.y)}
+            g._cast_skill(sid)
+            self.assertEqual(g.monsters[0].hp, 100)  # 无射程加成时打不到
+
+    def test_ranger_heart_shows_monster_hp_bars(self):
+        from game.core.entities import Monster
+        from game.ui import render, terminal
+        terminal._COLOR = False
+        g = Game(seed=3)
+        self._promote(g, 3)
+        p = g.player
+        self.assertEqual(p.mod('skill_range'), 1)
+        self.assertEqual(p.mod('fov_pct'), 50)
+        self.assertEqual(p.mod('see_monster_hp'), 1)
+        m = Monster(p.x, p.y - 1, '木桩', 'o', 'yellow', 5, 10, 1, 0, 1)
+        g.grid[p.y - 1][p.x] = g.grid[p.y][p.x]  # 确保目标格可站立且可见
+        g.monsters = [m]
+        g.update_fov()
+        # 血条行由 _monster_hp_lines 直接生成 (与是否在 FOV 内无关)
+        lines = render._monster_hp_lines(g)
+        self.assertEqual(len(lines), 1)
+        self.assertIn('木桩', lines[0])
+        self.assertIn('5/10', lines[0])
+        p.mods['see_monster_hp'] = 0
+        self.assertEqual(render._monster_hp_lines(g), [])
+
+    def test_character_panel_shows_heart_description(self):
+        from game.ui import render, terminal
+        from game.ui.text import strip_ansi
+        terminal._COLOR = False
+        g = Game(seed=3)
+        self._promote(g, 1)
+        g.step('c')
+        frame = strip_ansi(render.render_screen(g))
+        self.assertIn('[职业] 不屈之心 Lv.1/5', frame)
+        self.assertIn('攻击 +10%', frame)
+        self.assertIn('眩晕', frame)
+
+    def test_skill_description_uses_current_level(self):
+        from game.systems.skills import describe_skill
+        from game.systems import progression
+        g = Game(seed=3)
+        g._learn_skill('heavy_strike')   # 主动: 205% 攻击 +3
+        lvl1 = describe_skill('heavy_strike', 1)
+        lvl3 = describe_skill('heavy_strike', 3)
+        self.assertIn('205%', lvl1)
+        self.assertIn('额外 +3', lvl1)
+        self.assertIn('266%', lvl3)      # 205% × 1.3 = 266.5 → 266 (四舍六入五成双)
+        self.assertIn('额外 +4', lvl3)    # 3 × 1.3 = 3.9 → 4
+        # 被动技能也按等级换算显示
+        g._learn_skill('toughness')      # 最大生命 +16%, 防御 +2
+        self.assertIn('最大生命 +16%', describe_skill('toughness', 1))
+        self.assertIn('防御 +2', describe_skill('toughness', 1))
+        self.assertIn('最大生命 +23%', describe_skill('toughness', 4))   # 16 × 1.45
+        self.assertIn('防御 +3', describe_skill('toughness', 4))
+        self.assertEqual(describe_skill('toughness', 1),
+                         describe_skill('toughness', progression.skill_level(g.player, 'toughness')))
+
+    def test_fov_grows_with_heart(self):
+        from game.config import FLOOR
+        g = Game(seed=4)
+        p = g.player
+        for yy in range(0, 20):
+            for xx in range(5, 55):
+                g.grid[yy][xx] = FLOOR
+        p.x, p.y = 30, 10
+        g.update_fov()
+        base = len(g.visible)
+        self._promote(g, 2)
+        p.x, p.y = 30, 10
+        g.update_fov()
+        self.assertGreater(len(g.visible), base)
 
 
 if __name__ == '__main__':

@@ -112,6 +112,60 @@ EQUIP_NAMES = {
 }
 
 # 各层商店出现各等阶装备的权重 (高层商店更强更贵)
+# 套装: 每套 5 件 (武器/头盔/衣服/裤子/鞋子), 集齐 2 / 4 / 5 件获得额外加成
+# bonus2 / bonus4 为属性加成, bonus5 为特殊效果 (effect5 为效果说明)
+SETS = {
+    'flame': {
+        'name': '炎龙', 'color': 'bright_red',
+        'pieces': {'weapon': '炎龙之刃', 'helmet': '炎龙战盔', 'armor': '炎龙胸甲',
+                   'pants': '炎龙护腿', 'shoes': '炎龙战靴'},
+        'bonus2': {'atk_pct': 8},
+        'bonus4': {'crit_mult': 25, 'crit': 5},
+        'bonus5': {'burn_chance': 35},
+        'effect5': '攻击附带灼烧: 35% 概率点燃目标 3 回合 (每回合 15% 攻击力)',
+    },
+    'rock': {
+        'name': '磐石', 'color': 'yellow',
+        'pieces': {'weapon': '磐石战锤', 'helmet': '磐石头盔', 'armor': '磐石胸甲',
+                   'pants': '磐石护腿', 'shoes': '磐石战靴'},
+        'bonus2': {'hp_pct': 12},
+        'bonus4': {'dmg_reduce': 10, 'df_pct': 15},
+        'bonus5': {'hp_regen_pct': 4},
+        'effect5': '不灭之躯: 每回合回复 4% 最大生命',
+    },
+    'gale': {
+        'name': '疾风', 'color': 'bright_green',
+        'pieces': {'weapon': '疾风之刃', 'helmet': '疾风兜帽', 'armor': '疾风轻甲',
+                   'pants': '疾风长裤', 'shoes': '疾风战靴'},
+        'bonus2': {'dodge': 8},
+        'bonus4': {'atk_pct': 10, 'crit': 5},
+        'bonus5': {'combo_chance': 30},
+        'effect5': '连击: 30% 概率追加一次 50% 伤害的攻击',
+    },
+    'arcane': {
+        'name': '奥术', 'color': 'bright_blue',
+        'pieces': {'weapon': '奥术法杖', 'helmet': '奥术头冠', 'armor': '奥术长袍',
+                   'pants': '奥术护腿', 'shoes': '奥术便鞋'},
+        'bonus2': {'spell_pct': 15},
+        'bonus4': {'mp_pct': 20, 'mp_regen': 2},
+        'bonus5': {'mp_on_kill_pct': 5},
+        'effect5': '魔力回响: 击杀怪物回复 5% 最大法力',
+    },
+    'night': {
+        'name': '夜影', 'color': 'bright_magenta',
+        'pieces': {'weapon': '夜影之刃', 'helmet': '夜影面具', 'armor': '夜影斗篷',
+                   'pants': '夜影护腿', 'shoes': '夜影之靴'},
+        'bonus2': {'crit': 8, 'lifesteal_hit': 3},
+        'bonus4': {'dodge': 10, 'execute': 20},
+        'bonus5': {'revive_once': 1},
+        'effect5': '暗影不灭: 每层首次受到致命伤害时复活并回复 30% 生命',
+    },
+}
+# 套装部件名 -> 套装 id
+SET_BY_NAME = {name: sid for sid, s in SETS.items() for name in s['pieces'].values()}
+SET_PIECE_CHANCE = 0.28   # 生成装备时成为套装部件的概率
+
+# 各层商店出现各等阶装备的权重 (高层商店更强更贵)
 TIER_WEIGHTS = {
     1: {'silver': 1.0},
     2: {'silver': 1.0},

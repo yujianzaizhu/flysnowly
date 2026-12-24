@@ -8,6 +8,8 @@ from game import Game
 from game.config import FLOOR, HIDDEN_SKILL_LEVEL, MAX_SKILLS, SHOP_REFRESH_BASE, exp_for_level
 from game.data.skills import SKILLS
 from game.systems import equipment as equip_sys, progression, shop as shop_sys
+from game.ui import render
+from game.ui.text import strip_ansi
 
 
 def _equip_item(tier='epic', slot='weapon', quality='fine', name='测试装备', level=0, base=None):
@@ -112,12 +114,16 @@ class ShopStockTest(unittest.TestCase):
              'desc': equip_sys.mods_text(dagger), 'price': 10},
         ]
         atk0 = p.atk
-        g.step('1')
+        g.step('1')                       # 空部位 → 直接装备
         self.assertEqual(p.atk, atk0 + 10)
         self.assertEqual(p.equipment['weapon']['name'], '铁剑')
-        g.step('2')
+        g.step('2')                       # 已有武器 → 打开装备对比
+        self.assertEqual(g.overlay['type'], 'compare')
+        self.assertEqual(g.overlay['source'], 'shop')
+        g.step('1')                       # 换上, 换下的放入背包
         self.assertEqual(p.equipment['weapon']['name'], '匕首')
         self.assertEqual(p.atk, atk0 + 4)
+        self.assertEqual([it['name'] for it in p.bag_items], ['铁剑'])
 
         # 已拥有同名装备 → 不能重复购买
         ov['stock'].append({'kind': 'equipment', 'item': _equip_item(name='匕首', base={'atk': 4}),
@@ -153,14 +159,14 @@ class ShopStockTest(unittest.TestCase):
         g = Game(seed=5)
         p = g.player
         p.gold = 99999
-        g._learn_skill('toughness')  # passive: hp_pct 25, df 2
+        g._learn_skill('toughness')  # passive: hp_pct 20, df 2
         self.assertEqual(p.mods['df'], 2)
         g._open_shop()
         ov = g.overlay
         ov['stock'] = [{'kind': 'skill_upgrade', 'sid': 'toughness', 'name': '升级·坚韧', 'desc': '', 'price': 10}]
         g.step('1')
         self.assertEqual(progression.skill_level(p, 'toughness'), 2)
-        self.assertGreater(p.mods['hp_pct'], 25)  # 升级后被动加成提高
+        self.assertGreater(p.mods['hp_pct'], 16)  # 升级后被动加成提高
         self.assertTrue(ov['stock'][0].get('sold'))
         g.step('q')
 
@@ -248,6 +254,192 @@ class ShopStockTest(unittest.TestCase):
         self.assertEqual((p.x, p.y), found)
         g.step('q')
         self.assertIsNone(g.overlay)
+
+
+class BagAndSellTest(unittest.TestCase):
+    """背包 (10 格, 同种药水一格最多 10 个) 与换下装备回收半价。"""
+
+    def test_bag_slots_and_stack_limit(self):
+        from game.config import BAG_CAPACITY, POTION_STACK
+        g = Game(seed=5)
+        p = g.player
+        p.potions = 0
+        p.mana_potions = 0
+        self.assertEqual(p.bag_slots_used(), 0)
+        self.assertEqual(p.bag_add('potion', 3), 3)
+        self.assertEqual(p.bag_add('mana', 2), 2)
+        self.assertEqual(p.bag_slots_used(), 2)
+        self.assertEqual([s['label'] for s in p.bag_stacks()], ['治疗药水', '法力药水'])
+        self.assertEqual(p.bag_add('potion', 20), POTION_STACK - 3)   # 一格最多堆 10 个
+        self.assertEqual(p.potions, POTION_STACK)
+        self.assertEqual(p.bag_add('potion', 1), 0)
+        self.assertFalse(p.bag_can_add('potion'))
+        self.assertLessEqual(p.bag_slots_used(), BAG_CAPACITY)
+
+    def test_pickup_potion_respects_stack_limit(self):
+        from game.config import POTION_STACK
+        from game.core.entities import Item
+        g = Game(seed=5)
+        p = g.player
+        p.potions = POTION_STACK - 1
+        g.items = [Item(p.x, p.y, 'potion', 0)]
+        g._pick_up()
+        self.assertEqual(p.potions, POTION_STACK)
+        self.assertEqual(g.items, [])
+
+        g.items = [Item(p.x, p.y, 'potion', 0)]
+        g._pick_up()
+        self.assertEqual(p.potions, POTION_STACK)
+        self.assertEqual(len(g.items), 1)     # 满格时留在地上
+        self.assertIn('放不下', g.messages[-1][0])
+
+    def test_shop_blocks_potion_purchase_at_stack_limit(self):
+        from game.config import POTION_STACK
+        g = Game(seed=5)
+        p = g.player
+        item = {'kind': 'potion', 'name': '治疗药水', 'desc': '', 'price': 1}
+        p.potions = POTION_STACK - 1
+        self.assertIsNone(shop_sys.purchase_block_reason(p, item))
+        p.potions = POTION_STACK
+        reason = shop_sys.purchase_block_reason(p, item)
+        self.assertIn('上限', reason)
+
+    def test_sell_value_is_half_of_price(self):
+        item = _equip_item(tier='legendary', name='龙牙剑', base={'atk': 20})
+        self.assertEqual(equip_sys.sell_value(item), max(1, equip_sys.price_of(item, 0) // 2))
+
+    def test_buy_equipment_sell_old_option(self):
+        g = Game(seed=5)
+        p = g.player
+        p.gold = 1000
+        old = _equip_item(tier='gold', name='铁剑', base={'atk': 10})
+        new = _equip_item(tier='legendary', name='龙牙剑', base={'atk': 30})
+        equip_sys.equip_item(p, old)
+        g._open_shop()
+        ov = g.overlay
+        ov['stock'] = [{'kind': 'equipment', 'item': new, 'name': equip_sys.full_name(new),
+                        'desc': equip_sys.mods_text(new), 'price': 50}]
+        gold0 = p.gold
+        g.step('1')                       # 打开对比
+        self.assertEqual(g.overlay['type'], 'compare')
+        self.assertIn('属性变化', strip_ansi(render.render_screen(g)))
+        g.step('3')                       # 换上并卖出旧装备
+        self.assertEqual(p.equipment['weapon']['name'], '龙牙剑')
+        self.assertEqual(p.gold, gold0 - 50 + equip_sys.sell_value(old))
+        self.assertEqual(p.bag_items, [])
+        self.assertIs(g.overlay, g.shop)
+        g.step('q')
+
+    def test_buy_equipment_keep_new_in_bag(self):
+        g = Game(seed=5)
+        p = g.player
+        p.gold = 1000
+        old = _equip_item(tier='legendary', name='龙牙剑', base={'atk': 30})
+        new = _equip_item(tier='gold', name='铁剑', base={'atk': 10})
+        equip_sys.equip_item(p, old)
+        g._open_shop()
+        ov = g.overlay
+        ov['stock'] = [{'kind': 'equipment', 'item': new, 'name': equip_sys.full_name(new),
+                        'desc': equip_sys.mods_text(new), 'price': 50}]
+        gold0 = p.gold
+        g.step('1')
+        g.step('2')                       # 不换, 新装备放入背包
+        self.assertEqual(p.equipment['weapon']['name'], '龙牙剑')
+        self.assertEqual([it['name'] for it in p.bag_items], ['铁剑'])
+        self.assertEqual(p.gold, gold0 - 50)
+        g.step('q')
+
+    def test_buy_equipment_cancel_purchase(self):
+        g = Game(seed=5)
+        p = g.player
+        p.gold = 1000
+        old = _equip_item(tier='gold', name='铁剑', base={'atk': 10})
+        new = _equip_item(tier='legendary', name='龙牙剑', base={'atk': 30})
+        equip_sys.equip_item(p, old)
+        g._open_shop()
+        ov = g.overlay
+        ov['stock'] = [{'kind': 'equipment', 'item': new, 'name': equip_sys.full_name(new),
+                        'desc': equip_sys.mods_text(new), 'price': 50}]
+        gold0 = p.gold
+        g.step('1')
+        g.step('q')                       # 取消购买
+        self.assertEqual(p.gold, gold0)
+        self.assertFalse(ov['stock'][0].get('sold'))
+        self.assertEqual(p.equipment['weapon']['name'], '铁剑')
+        self.assertEqual(p.bag_items, [])
+        g.step('q')
+
+    def test_pickup_equipment_opens_compare(self):
+        from game.core.entities import Item
+        g = Game(seed=5)
+        p = g.player
+        old = _equip_item(tier='gold', name='铁剑', base={'atk': 10})
+        new = _equip_item(tier='epic', name='暗影之刃', base={'atk': 25})
+        equip_sys.equip_item(p, old)
+        g.items = [Item(p.x, p.y, 'equip', 0, payload=new)]
+        g._pick_up()
+        self.assertEqual(g.overlay['type'], 'compare')
+        self.assertEqual(g.overlay['source'], 'pickup')
+        self.assertEqual(p.equipment['weapon']['name'], '铁剑')   # 还没换
+        g.step('1')                                              # 换上, 旧的进背包
+        self.assertEqual(p.equipment['weapon']['name'], '暗影之刃')
+        self.assertEqual([it['name'] for it in p.bag_items], ['铁剑'])
+        self.assertIsNone(g.overlay)
+
+    def test_pickup_equipment_discard(self):
+        from game.core.entities import Item
+        g = Game(seed=5)
+        p = g.player
+        old = _equip_item(tier='legendary', name='龙牙剑', base={'atk': 30})
+        new = _equip_item(tier='gold', name='铁剑', base={'atk': 10})
+        equip_sys.equip_item(p, old)
+        g.items = [Item(p.x, p.y, 'equip', 0, payload=new)]
+        g._pick_up()
+        g.step('q')                       # 丢弃
+        self.assertEqual(p.equipment['weapon']['name'], '龙牙剑')
+        self.assertEqual(p.bag_items, [])
+        self.assertIsNone(g.overlay)
+
+    def test_bag_overlay_equip_discard_and_shop_sell(self):
+        g = Game(seed=5)
+        p = g.player
+        p.gold = 0
+        spare = _equip_item(tier='gold', name='铁剑', base={'atk': 10})
+        spare2 = _equip_item(tier='gold', name='匕首', base={'atk': 4})
+        p.bag_items = [spare, spare2]
+        self.assertEqual(p.bag_slots_used(), 3)   # 2 件装备 + 1 格治疗药水
+
+        g.step('i')                               # 打开背包
+        self.assertEqual(g.overlay['type'], 'bag')
+        g.step('1')                               # 选择第 1 件 → 对比
+        self.assertEqual(g.overlay['type'], 'compare')
+        self.assertEqual(g.overlay['source'], 'bag')
+        g.step('x')                               # 丢弃
+        self.assertEqual([it['name'] for it in p.bag_items], ['匕首'])
+        self.assertEqual(g.overlay['type'], 'bag')
+        g.step('q')
+
+        # 商店里可以卖背包装备 (半价)
+        g._open_shop()
+        g.step('s')                               # 出售面板
+        self.assertEqual(g.overlay['type'], 'sell')
+        g.step('1')
+        self.assertEqual(p.bag_items, [])
+        self.assertEqual(p.gold, equip_sys.sell_value(spare2))
+        g.step('q')
+        self.assertEqual(g.overlay['type'], 'shop')
+        g.step('q')
+
+    def test_bag_capacity_blocks_new_equipment(self):
+        from game.config import BAG_CAPACITY
+        g = Game(seed=5)
+        p = g.player
+        p.potions = 0
+        p.mana_potions = 0
+        p.bag_items = [_equip_item(name='备用%d' % i) for i in range(BAG_CAPACITY)]
+        self.assertFalse(p.bag_can_add_item())
+        self.assertFalse(p.bag_add_item(_equip_item(name='多余')))
+        self.assertEqual(p.bag_slots_used(), BAG_CAPACITY)
 
 
 if __name__ == '__main__':

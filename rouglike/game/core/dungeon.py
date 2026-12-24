@@ -15,9 +15,13 @@
 from dataclasses import dataclass, field
 
 from ..config import MAP_W, MAP_H, MAX_DEPTH, WALL, FLOOR, STAIRS
-from ..data.monsters import (FINAL_BOSS, GRADES, GROWTH_ATK, GROWTH_GOLD, GROWTH_HP, GROWTH_XP,
-                             HIDDEN_BOSS, HIDDEN_BOSS_CHANCE, MID_BOSSES, MONSTER_SKILLS,
-                             TEMPLATE_BY_NAME, grade_chances, pick_template)
+from ..data.monsters import (BOSS_BASE_RANGE, DEATHRATTLE_CHANCE, DEATHRATTLE_MIN_DEPTH,
+                             DEEP_ABILITIES, DEEP_ABILITY_CHANCE, DEEP_ABILITY_MIN_DEPTH,
+                             FINAL_BOSS, GRADES, GROWTH_ATK, GROWTH_GOLD, GROWTH_HP, GROWTH_XP,
+                             HIDDEN_BOSS, HIDDEN_BOSS_CHANCE, MID_BOSSES, MONSTER_DEATHRATTLES,
+                             MONSTER_SKILLS, REVIVE_LORD_DEPTH, REVIVE_MIN_DEPTH, REVIVE_SPECIES,
+                             SPECIES_DEATHRATTLE, TEMPLATE_BY_NAME, grade_chances, pick_template,
+                             species_range)
 from ..systems import equipment as equip_sys
 from .entities import Item, Monster
 from .geometry import Room
@@ -26,6 +30,21 @@ ITEM_KINDS = ('potion', 'mana', 'gold', 'equip')
 ITEM_WEIGHTS = (32, 12, 26, 30)
 MIN_MONSTER_START_DIST = 7
 PLACEMENT_ATTEMPTS = 800
+
+# 每层普通怪物数量: 起始 5 只, 每层 +2 (层数步进 + 每 1 层额外 +1), 上限 20 只
+# 例: 1 层 7 只, 5 层 15 只, 8 层起 20 只 (最终层固定 8 只)
+MONSTER_BASE = 5
+MONSTER_DEPTH_STEP = 1
+MONSTER_EXTRA_EVERY = 1
+MONSTER_MAX = 20
+MONSTER_FINAL = 8
+
+
+def monster_count(depth, is_final=False):
+    """该层普通怪物数量 (随层数提升, 有上限)。"""
+    if is_final:
+        return MONSTER_FINAL
+    return min(MONSTER_MAX, MONSTER_BASE + MONSTER_DEPTH_STEP * depth + depth // MONSTER_EXTRA_EVERY)
 
 
 @dataclass
@@ -83,8 +102,8 @@ def generate_level(rng, depth, owned_names=()):
         level.monsters.append(level.hidden_boss)
         blocked.add((hx, hy))
 
-    # 普通怪物 (按层数随机等阶); 地图较大, 数量随层数增长
-    count = 8 if is_final else min(13, 3 + depth + depth // 4)
+    # 普通怪物 (按层数随机等阶)
+    count = monster_count(depth, is_final)
     elite_p, head_p = grade_chances(depth)
     placed, attempts = 0, 0
     while placed < count and attempts < PLACEMENT_ATTEMPTS:
@@ -153,7 +172,27 @@ def make_monster(rng, tpl, depth, x, y, grade='normal'):
                 grade=grade, base_name=name, species_skill=species_skill,
                 race_skill=race_skill, drop_skill=drop_skill)
     _apply_monster_skills(m, (species_skill, race_skill))
+    m.attack_range = species_range(name, depth)
+    _apply_depth_traits(m, rng, depth, name, grade)
     return m
+
+
+def _apply_depth_traits(m, rng, depth, species, grade):
+    """按层数追加机制: 深层技能 / 多条命 / 亡语。"""
+    if depth >= DEEP_ABILITY_MIN_DEPTH and rng.random() < DEEP_ABILITY_CHANCE:
+        pool = [sid for sid in DEEP_ABILITIES if all(a['id'] != sid for a in m.abilities)]
+        if pool:
+            sid = rng.choice(pool)
+            m.abilities.append({'id': sid, **MONSTER_SKILLS[sid]})
+    revives = 0
+    if depth >= REVIVE_MIN_DEPTH:
+        revives += REVIVE_SPECIES.get(species, 0)
+        if depth >= REVIVE_LORD_DEPTH and grade == 'lord':
+            revives += 1
+    m.revives = revives
+    if depth >= DEATHRATTLE_MIN_DEPTH and rng.random() < DEATHRATTLE_CHANCE:
+        dr = SPECIES_DEATHRATTLE.get(species) or rng.choice(list(MONSTER_DEATHRATTLES))
+        m.deathrattle = dr
 
 
 def make_boss(rng, spec, depth, x, y, kind):
@@ -168,6 +207,7 @@ def make_boss(rng, spec, depth, x, y, kind):
                 gold=gold, grade='lord', kind=kind, base_name=spec['name'],
                 is_boss=(kind == 'final_boss'), drop_skill=spec.get('drop_skill', ''))
     m.desc = spec.get('desc', '')
+    m.attack_range = BOSS_BASE_RANGE + depth // 4
     passive = spec.get('passive', {})
     m.dodge += passive.get('dodge', 0)
     m.crit += passive.get('crit', 0)
@@ -185,6 +225,9 @@ def make_boss(rng, spec, depth, x, y, kind):
     if enr:
         m.enrage_pct, m.enrage_atk_pct = enr
     m.summons = [dict(s, done=False) for s in spec.get('summons', ())]
+    m.deathrattle = spec.get('deathrattle', '')
+    if depth >= REVIVE_LORD_DEPTH and kind == 'midboss':
+        m.revives = 1
     return m
 
 

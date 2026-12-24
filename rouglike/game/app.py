@@ -5,8 +5,12 @@ import argparse
 import sys
 
 from .game import Game
+from .systems import leaderboard
 from .ui import terminal
 from .ui.render import render_screen, render_title
+from .ui.text import display_width
+
+MAX_NAME_WIDTH = 16
 
 
 def play_game(game):
@@ -15,6 +19,23 @@ def play_game(game):
         terminal.draw(render_screen(game))
         game.step(terminal.read_key())
     return game.status
+
+
+def prompt_signature(game):
+    """通关后请玩家输入署名 (回车确认, 留空则使用默认署名)。"""
+    typed = ''
+    while True:
+        terminal.draw(render_screen(game, end='won', prompt=typed))
+        key = terminal.read_key()
+        if key in ('\r', '\n'):
+            break
+        if key in ('ESC', '\x1b', '\x03'):
+            break
+        if key in ('\x08', '\x7f'):
+            typed = typed[:-1]
+        elif len(key) == 1 and key.isprintable() and display_width(typed) < MAX_NAME_WIDTH:
+            typed += key
+    return typed.strip()
 
 
 def main(argv=None):
@@ -36,7 +57,12 @@ def main(argv=None):
             result = play_game(game)
             if result == 'quit':
                 break
-            terminal.draw(render_screen(game, end=result))
+            if result == 'won':
+                name = prompt_signature(game)
+                entry, board = leaderboard.record_win(game, name)
+                terminal.draw(render_screen(game, end='won', entry=entry, leaderboard=board))
+            else:
+                terminal.draw(render_screen(game, end=result))
             if terminal.read_key() not in ('r', 'R'):
                 break
         return 0
