@@ -1,3 +1,0 @@
-imu_topic_frame_id: imu
-serial_port: /dev/imu
-baud_rate: 115200

@@ -1,0 +1,136 @@
+# -*- coding: utf-8 -*-
+"""战斗数值与防御机制测试。"""
+
+import random
+import unittest
+
+from game import Game
+from game.config import MAX_DEPTH
+from game.core.entities import Monster
+from game.systems import combat
+
+
+class CombatRulesTest(unittest.TestCase):
+    def test_roll_hit_bounds_and_crit(self):
+        rng = random.Random(0)
+        for _ in range(100):
+            dmg, crit = combat.roll_hit(10, 2, rng)
+            self.assertGreaterEqual(dmg, 1)
+            self.assertFalse(crit)
+        crits = 0
+        for _ in range(200):
+            _, crit = combat.roll_hit(10, 2, rng, crit=100)
+            crits += crit
+        self.assertGreater(crits, 100)
+
+    def test_damage_reduce_cap(self):
+        rng = random.Random(1)
+        for _ in range(50):
+            dmg, mp, absorbed = combat.monster_damage(20, 0, rng, dmg_reduce=90)
+            self.assertLessEqual(dmg, 5)  # 上限 75% 减伤
+            self.assertEqual(absorbed, 0)
+
+    def test_mana_shield_absorbs_with_mana(self):
+        g = Game(seed=5)
+        p = g.player
+        p.base_df = 0
+        p.base_max_hp = 500
+        p.base_max_mp = 300
+        p.hp = 500
+        p.mp = 300
+        m = Monster(0, 0, '木桩', 'o', 'yellow', 999, 999, 21, 0, 1)
+        g.monsters = [m]
+        p.mods['mana_shield'] = 40
+        g._monster_attack(m)
+        loss = 500 - p.hp
+        self.assertIn(loss, (13, 14))
+        self.assertLess(p.mp, 300)
+        self.assertEqual(p.mp % 2, 0)
+
+    def test_thorns_reflect(self):
+        g = Game(seed=5)
+        p = g.player
+        p.base_df = 0
+        p.base_max_hp = 500
+        p.hp = 500
+        p.base_atk = 20
+        p.mods['thorns'] = 50
+        m = Monster(0, 0, '木桩', 'o', 'yellow', 999, 999, 10, 0, 1)
+        g.monsters = [m]
+        hp0 = m.hp
+        g._monster_attack(m)
+        self.assertEqual(m.hp, hp0 - 10)
+
+    def test_dodge_statistically(self):
+        g = Game(seed=6)
+        p = g.player
+        p.base_df = 0
+        p.base_max_hp = 5000
+        p.hp = 5000
+        p.mods['dodge'] = 60
+        m = Monster(0, 0, '木桩', 'o', 'yellow', 999, 999, 10, 0, 1)
+        g.monsters = [m]
+        dodged = 0
+        for _ in range(200):
+            p.hp = p.max_hp
+            before = p.hp
+            g._monster_attack(m)
+            if p.hp == before:
+                dodged += 1
+        self.assertGreater(dodged, 80)
+        self.assertLess(dodged, 160)
+
+
+class LifecycleTest(unittest.TestCase):
+    def test_boss_enrages_at_half_hp(self):
+        g = Game(seed=8)
+        g.new_level(MAX_DEPTH)
+        boss = [m for m in g.monsters if m.is_boss][0]
+        g.monsters = [boss]
+        g.player.base_max_hp = 10000
+        g.player.hp = 10000
+        g.player.base_df = 1000
+        boss.hp = boss.max_hp // 2
+        atk_before = boss.atk
+        g._monster_attack(boss)
+        self.assertTrue(boss.enraged)
+        self.assertEqual(boss.atk, int(atk_before * 1.35))
+
+    def test_win_by_killing_boss(self):
+        g = Game(seed=8)
+        g.new_level(MAX_DEPTH)
+        boss = [m for m in g.monsters if m.is_boss][0]
+        g.monsters = [boss]
+        boss.hp = 1
+        p = g.player
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, ny = boss.x + dx, boss.y + dy
+            if 0 <= nx < len(g.grid[0]) and 0 <= ny < len(g.grid) and g.grid[ny][nx] == '.' and (nx, ny) != g.merchant:
+                p.x, p.y = nx, ny
+                key = {(1, 0): 'a', (-1, 0): 'd', (0, 1): 'w', (0, -1): 's'}[(dx, dy)]
+                break
+        g.step(key)
+        self.assertEqual(g.status, 'won')
+        self.assertIn('赢得了胜利', g.build_screen(end='won'))
+
+    def test_death(self):
+        g = Game(seed=9)
+        p = g.player
+        p.hp = 1
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, ny = p.x + dx, p.y + dy
+            if g.grid[ny][nx] != '#' and (nx, ny) != g.merchant:
+                g.monsters = [Monster(nx, ny, '兽人', 'o', 'yellow', 999, 999, 99, 0, 1, aggro=True)]
+                key = {(1, 0): 'd', (-1, 0): 'a', (0, 1): 's', (0, -1): 'w'}[(dx, dy)]
+                break
+        g.step(key)
+        self.assertEqual(g.status, 'dead')
+        self.assertIn('你倒在了地牢', g.build_screen(end='dead'))
+
+    def test_quit_key(self):
+        g = Game(seed=10)
+        self.assertEqual(g.step('q'), 'quit')
+
+
+if __name__ == '__main__':
+    unittest.main()
