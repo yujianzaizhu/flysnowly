@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
 """战斗数值计算 (纯函数, 不依赖 Game 状态)。
 
-与原先的单文件实现保持一致的计算顺序与随机数消耗,
-确保相同随机种子下的战斗结果可复现。
+伤害类型:
+    physical 物理: 受目标防御、物理抗性 (phys_res)、物理折射 (phys_refract) 影响
+    magic    法术: 受目标魔法抗性 (magic_res)、元素抗性 (elem_res, 仅元素法术)、
+                   魔法折射 (magic_refract) 影响; 伤害基数来自法伤
+    true     真实: 无视防御与一切抗性/折射
+暴击: 暴击伤害 (150% + 暴伤加成) 会被目标的暴击伤害减免 (crit_res) 削减。
 """
 
 
@@ -11,19 +15,31 @@ def roll_dodge(dodge_pct, rng):
     return rng.randint(1, 100) <= min(60, dodge_pct)
 
 
-def roll_hit(atk, target_df, rng, mult=1.0, bonus=0.0, spell_pct=0, execute=0,
-             target_low=False, crit=0, crit_mult=0):
-    """计算一次物理/法术攻击的伤害, 返回 (伤害, 是否暴击)。"""
-    base = atk * mult + bonus
-    if spell_pct:
-        base *= 1 + spell_pct / 100
+def roll_hit(attack, target_df, rng, mult=1.0, bonus=0.0, dmg_type='physical',
+             resist=0, elem_res=0, elemental=False, refract=0, distance=1,
+             execute=0, target_low=False, crit=0, crit_mult=0, crit_res=0):
+    """单次伤害结算 (玩家 → 怪物), 返回 (伤害, 是否暴击)。
+
+    distance 为玩家与目标的距离 (格); 折射只在 distance > 1 时生效。
+    """
+    base = attack * mult + bonus
     if execute > 0 and target_low:
         base *= 1 + execute / 100
-    is_crit = rng.randint(1, 100) <= min(80, crit)
+    is_crit = rng.randint(1, 100) <= min(80, crit) if crit > 0 else False
     if is_crit:
-        base *= 1 + (50 + crit_mult) / 100
-    dmg = max(1, int(base * (0.9 + rng.random() * 0.2)) - target_df)
-    return dmg, is_crit
+        extra = (50 + crit_mult) * (100 - min(80, crit_res)) / 100
+        base *= 1 + extra / 100
+    dmg = int(base * (0.9 + rng.random() * 0.2))
+    if dmg_type != 'true':
+        dmg = max(1, dmg - target_df)
+        pct = min(90, resist)
+        if elemental:
+            pct = min(90, pct + elem_res)
+        if refract and distance > 1:
+            pct = min(90, pct + refract * (distance - 1))
+        if pct > 0:
+            dmg = max(1, int(dmg * (100 - pct) / 100))
+    return max(1, dmg), is_crit
 
 
 def monster_damage(atk, df, rng, dmg_reduce=0, mana_shield=0, mp=0, mult=1.0):
@@ -50,3 +66,12 @@ def monster_damage(atk, df, rng, dmg_reduce=0, mana_shield=0, mp=0, mult=1.0):
 def thorns_damage(atk, thorns_pct, target_df):
     """荆棘反弹伤害。"""
     return max(1, int(atk * thorns_pct / 100) - target_df)
+
+
+def apply_heal_res(amount, heal_res):
+    """重伤: 目标的 heal_res 削减攻击者的吸血/回复量。"""
+    if amount <= 0:
+        return 0
+    if heal_res <= 0:
+        return amount
+    return max(1, int(amount * (100 - min(90, heal_res)) / 100))

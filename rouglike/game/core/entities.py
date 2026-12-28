@@ -4,6 +4,9 @@
 from dataclasses import dataclass, field
 
 from ..config import BAG_CAPACITY, POTION_STACK, exp_for_level
+from ..data import attributes
+from ..data.attributes import ATTR_IDS, BASIC_ATTACK, START_ATTRS
+from ..data.classes import CLASS_LINEAGE
 from ..data.skills import SKILLS, new_mods
 
 
@@ -48,6 +51,17 @@ class Monster:
     attack_range: int = 1          # 攻击距离 (随层数提升, 远程怪更远)
     revives: int = 0               # 剩余复活次数 (多条命)
     deathrattle: str = ''          # 亡语 id (死亡时触发, 来自 MONSTER_DEATHRATTLES)
+    # ---- 抗性 (针对不同职业的物理/法术/真实伤害) ----
+    phys_res: int = 0              # 物理抗性 %: 受到的物理伤害降低
+    magic_res: int = 0             # 魔法抗性 %: 受到的法术伤害降低
+    elem_res: int = 0              # 元素抗性 %: 火/冰/雷元素伤害额外降低
+    crit_res: int = 0              # 暴击伤害减免 %: 降低造成暴击时的额外倍率
+    heal_res: int = 0              # 重伤 %: 被攻击时攻击者的吸血/击杀回复降低
+    ranged_dodge: int = 0          # 对 2 格以外远程攻击的额外闪避 %
+    phys_refract: int = 0          # 物理折射: 距离每多 1 格, 物理伤害降低的百分比
+    magic_refract: int = 0         # 魔法折射: 距离每多 1 格, 法术伤害降低的百分比
+    magic_reflect: int = 0         # 魔法反射 %: 概率把 30% 法术伤害反射给施法者
+    profile: str = ''              # 抗性档案 id (RESIST_PROFILES)
 
 
 @dataclass
@@ -65,10 +79,10 @@ class Player:
     y: int = 0
     hp: int = 0
     mp: int = 0
-    base_max_hp: int = 45
-    base_atk: int = 9
-    base_df: int = 2
-    base_max_mp: int = 12
+    # 属性系统: 基础属性 (升级/药剂提升); 装备/被动通过 mods 追加
+    strength: int = START_ATTRS['strength']
+    dexterity: int = START_ATTRS['dexterity']
+    intellect: int = START_ATTRS['intellect']
     base_mp_regen: int = 1
     lvl: int = 1
     exp: int = 0
@@ -91,6 +105,8 @@ class Player:
     revive_used: int = 0                               # 本层已用掉的复活次数
     dot_turns: int = 0
     dot_dmg: int = 0
+    hp_regen_acc: float = 0.0                          # 小数回血累积
+    mp_regen_acc: float = 0.0                          # 小数回蓝累积
 
     def __post_init__(self):
         self.exp_next = exp_for_level(self.lvl)
@@ -108,21 +124,67 @@ class Player:
                 value -= d['value']
         return value
 
+    # ---------- 属性系统 ----------
+
+    def lineage(self):
+        return CLASS_LINEAGE.get(self.cls, 'generic')
+
+    def attr(self, name):
+        """总属性 = 基础属性 + 装备/被动/增益加成 (至少 1)。"""
+        return max(1, getattr(self, name) + self.mod(name))
+
+    def attr_dict(self):
+        return {a: self.attr(a) for a in ATTR_IDS}
+
+    def derived(self, key):
+        """按职业系别系数换算的派生属性 (未取整)。"""
+        return attributes.derive(self.attr_dict(), self.lineage())[key]
+
     @property
     def max_hp(self):
-        return max(1, int(self.base_max_hp * (100 + self.mod('hp_pct')) / 100))
-
-    @property
-    def atk(self):
-        return max(1, int((self.base_atk + self.mod('atk')) * (100 + self.mod('atk_pct')) / 100))
-
-    @property
-    def df(self):
-        return max(1, int((self.base_df + self.mod('df')) * (100 + self.mod('df_pct')) / 100))
+        base = self.derived('hp') + self.mod('hp')
+        return max(1, int(base * (100 + self.mod('hp_pct')) / 100))
 
     @property
     def max_mp(self):
-        return max(0, int((self.base_max_mp + self.mod('max_mp')) * (100 + self.mod('mp_pct')) / 100))
+        base = self.derived('mp') + self.mod('max_mp')
+        return max(0, int(base * (100 + self.mod('mp_pct')) / 100))
+
+    @property
+    def atk(self):
+        """物理攻击力 (受力量/敏捷影响, 因职业而异)。"""
+        base = self.derived('atk') + self.mod('atk')
+        return max(1, int(base * (100 + self.mod('atk_pct')) / 100))
+
+    @property
+    def magic(self):
+        """法术强度 (法伤, 受智力影响, 含法术伤害加成)。"""
+        base = self.derived('magic') + self.mod('magic')
+        return max(1, int(base * (100 + self.mod('spell_pct')) / 100))
+
+    @property
+    def df(self):
+        base = self.derived('df') + self.mod('df')
+        return max(1, int(base * (100 + self.mod('df_pct')) / 100))
+
+    @property
+    def crit_chance(self):
+        """暴击率: 属性换算 + 装备/被动加成 (仅作用于普通攻击)。"""
+        return max(0, int(round(self.derived('crit'))) + self.mod('crit'))
+
+    @property
+    def dodge_chance(self):
+        return max(0, int(round(self.derived('dodge'))) + self.mod('dodge'))
+
+    @property
+    def attack_range(self):
+        """普通攻击距离 (战士 1, 游侠 4, 法师 3)。"""
+        return BASIC_ATTACK[self.lineage()]['range']
+
+    @property
+    def basic_dmg_type(self):
+        """普通攻击伤害类型 (法师为法术, 其余物理)。"""
+        return BASIC_ATTACK[self.lineage()]['dmg_type']
 
     def active_skills(self):
         return [sid for sid in self.skills if SKILLS[sid]['type'] == 'active']

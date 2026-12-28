@@ -23,6 +23,35 @@ class CombatRulesTest(unittest.TestCase):
             crits += crit
         self.assertGreater(crits, 100)
 
+    def test_damage_types_and_resistances(self):
+        rng = random.Random(2)
+        # 真实伤害无视防御与抗性
+        true_dmg, _ = combat.roll_hit(20, 10, rng, dmg_type='true', resist=80)
+        normal_dmg, _ = combat.roll_hit(20, 10, rng, dmg_type='physical', resist=80)
+        self.assertGreater(true_dmg, normal_dmg)
+        # 物理抗性降低伤害
+        r1 = sum(combat.roll_hit(20, 0, rng, resist=0)[0] for _ in range(50))
+        r2 = sum(combat.roll_hit(20, 0, rng, resist=50)[0] for _ in range(50))
+        self.assertLess(r2, r1)
+        # 元素抗性只作用于元素伤害
+        e1 = sum(combat.roll_hit(20, 0, rng, dmg_type='magic', elem_res=50, elemental=True)[0]
+                 for _ in range(50))
+        e2 = sum(combat.roll_hit(20, 0, rng, dmg_type='magic', elem_res=50, elemental=False)[0]
+                 for _ in range(50))
+        self.assertLess(e1, e2)
+        # 折射: 距离越远伤害越低
+        far = sum(combat.roll_hit(20, 0, rng, dmg_type='magic', refract=15, distance=5)[0]
+                  for _ in range(50))
+        near = sum(combat.roll_hit(20, 0, rng, dmg_type='magic', refract=15, distance=1)[0]
+                   for _ in range(50))
+        self.assertLess(far, near)
+        # 暴击伤害减免: 降低暴击的额外倍率
+        c1 = sum(combat.roll_hit(20, 0, rng, crit=100, crit_mult=60, crit_res=0)[0]
+                 for _ in range(40))
+        c2 = sum(combat.roll_hit(20, 0, rng, crit=100, crit_mult=60, crit_res=60)[0]
+                 for _ in range(40))
+        self.assertGreater(c1, c2)
+
     def test_damage_reduce_cap(self):
         rng = random.Random(1)
         for _ in range(50):
@@ -33,40 +62,38 @@ class CombatRulesTest(unittest.TestCase):
     def test_mana_shield_absorbs_with_mana(self):
         g = Game(seed=5)
         p = g.player
-        p.base_df = 0
-        p.base_max_hp = 500
-        p.base_max_mp = 300
-        p.hp = 500
+        p.mods['df'] = -100           # 防御压到最低 1
+        p.strength = 200
+        p.intellect = 200
+        p.hp = p.max_hp
         p.mp = 300
         m = Monster(0, 0, '木桩', 'o', 'yellow', 999, 999, 21, 0, 1)
         g.monsters = [m]
         p.mods['mana_shield'] = 40
         g._monster_attack(m)
-        loss = 500 - p.hp
-        self.assertIn(loss, (13, 14))
+        loss = p.max_hp - p.hp
+        self.assertGreater(loss, 0)
+        self.assertLess(loss, 22)     # 40% 伤害被护盾吸收
         self.assertLess(p.mp, 300)
         self.assertEqual(p.mp % 2, 0)
 
     def test_thorns_reflect(self):
         g = Game(seed=5)
         p = g.player
-        p.base_df = 0
-        p.base_max_hp = 500
-        p.hp = 500
-        p.base_atk = 20
+        p.mods['df'] = -100
+        p.hp = p.max_hp
         p.mods['thorns'] = 50
         m = Monster(0, 0, '木桩', 'o', 'yellow', 999, 999, 10, 0, 1)
         g.monsters = [m]
         hp0 = m.hp
         g._monster_attack(m)
-        self.assertEqual(m.hp, hp0 - 10)
+        self.assertEqual(m.hp, hp0 - combat.thorns_damage(p.atk, 50, m.df))
 
     def test_dodge_statistically(self):
         g = Game(seed=6)
         p = g.player
-        p.base_df = 0
-        p.base_max_hp = 5000
-        p.hp = 5000
+        p.mods['df'] = -100
+        p.strength = 500
         p.mods['dodge'] = 60
         m = Monster(0, 0, '木桩', 'o', 'yellow', 999, 999, 10, 0, 1)
         g.monsters = [m]
@@ -87,9 +114,9 @@ class LifecycleTest(unittest.TestCase):
         g.new_level(MAX_DEPTH)
         boss = [m for m in g.monsters if m.is_boss][0]
         g.monsters = [boss]
-        g.player.base_max_hp = 10000
-        g.player.hp = 10000
-        g.player.base_df = 1000
+        g.player.strength = 2000
+        g.player.hp = g.player.max_hp
+        g.player.mods['df'] = 500
         boss.hp = boss.max_hp // 2
         atk_before = boss.atk
         g._monster_attack(boss)

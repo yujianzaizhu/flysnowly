@@ -34,7 +34,9 @@ class MonsterSkillTest(unittest.TestCase):
         g = Game(seed=1)
         _open_arena(g)
         p = g.player
-        p.base_df = 0
+        p.mods['df'] = -100          # 防御压到最低 1
+        p.strength = 100
+        p.hp = p.max_hp
         m = _skill_monster('crush', 11, 10, atk=20)
         g.monsters = [m]
         hp0 = p.hp
@@ -76,9 +78,9 @@ class MonsterSkillTest(unittest.TestCase):
         g = Game(seed=1)
         _open_arena(g)
         p = g.player
-        p.base_df = 0
-        p.base_max_hp = 10000
-        p.hp = 10000
+        p.mods['df'] = -100
+        p.mods['hp'] = 10000
+        p.hp = p.max_hp
         m = _skill_monster('goblin_fury', 11, 10, atk=20)
         g.monsters = [m]
         g._monster_act(m)
@@ -141,7 +143,8 @@ class MonsterSkillTest(unittest.TestCase):
         self.assertGreater(m.lifesteal, 0)
         m.hp = m.max_hp - 1
         p = g.player
-        p.base_df = 0
+        p.mods['df'] = -100
+        p.strength = 100
         p.hp = p.max_hp
         g.monsters = [m]
         g._monster_act(m)   # 普通攻击 → 吸血
@@ -235,13 +238,14 @@ class MonsterVarietyTest(unittest.TestCase):
     """怪物多样性: 射程/视野随层数提升, 深层技能, 减益/吸取, 多条命, 亡语, 酸液地形。"""
 
     def test_attack_range_grows_with_depth(self):
-        from game.data.monsters import species_range
+        from game.data.monsters import RANGE_DEPTH_STEP, species_range
         self.assertEqual(species_range('巨型蜘蛛', 1), 2)
-        self.assertGreater(species_range('哥布林', 9), species_range('哥布林', 1))
+        self.assertGreater(species_range('哥布林', RANGE_DEPTH_STEP),
+                           species_range('哥布林', 1))
         rng = random.Random(1)
         tpl = TEMPLATE_BY_NAME['哥布林']
         m1 = make_monster(rng, tpl, 1, 0, 0)
-        m2 = make_monster(rng, tpl, 9, 0, 0)
+        m2 = make_monster(rng, tpl, RANGE_DEPTH_STEP, 0, 0)
         self.assertGreater(m2.attack_range, m1.attack_range)
 
     def test_ranged_monster_attacks_without_moving(self):
@@ -281,6 +285,8 @@ class MonsterVarietyTest(unittest.TestCase):
             self.assertTrue(MONSTER_SKILLS[sid]['desc'])
 
     def test_aggro_range_grows_with_depth(self):
+        from game.data.monsters import AGGRO_BASE, AGGRO_DEPTH_STEP
+
         def noticed(depth, dist):
             g = Game(seed=1)
             _open_arena(g, cx=14, cy=10, half=8)
@@ -291,8 +297,8 @@ class MonsterVarietyTest(unittest.TestCase):
             g.monster_turn()
             return m.aggro
 
-        self.assertFalse(noticed(1, 8))   # 1 层视野 6 格
-        self.assertTrue(noticed(6, 8))    # 6 层视野 6+6//3 = 8 格
+        self.assertFalse(noticed(1, AGGRO_BASE + 2))                     # 1 层视野 6 格
+        self.assertTrue(noticed(AGGRO_DEPTH_STEP, AGGRO_BASE + 1))       # 深层视野 +1
 
     def test_revive_once(self):
         g = Game(seed=2)
@@ -347,27 +353,27 @@ class MonsterVarietyTest(unittest.TestCase):
         g = Game(seed=2)
         _open_arena(g)
         p = g.player
+        p.mods['hp'] = 500
+        p.hp = p.max_hp
         hp0 = p.hp
-        p.base_max_hp = 500
-        p.hp = 500
         m = Monster(p.x + 1, p.y, '骷髅', 's', 'white', 10, 10, 20, 0, 10,
                     deathrattle='bone_burst')
         g.monsters = [m]
         m.hp = 0
         g._on_monster_killed(m)
-        self.assertLess(p.hp, 500)
+        self.assertLess(p.hp, hp0)
 
     def test_drain_permanently_lowers_stats(self):
         from game.config import FLOOR
         g = Game(seed=2)
         _open_arena(g)
         p = g.player
-        p.base_max_hp = 100
-        p.hp = 100
+        p.strength = 100
+        p.hp = p.max_hp
         m = _skill_monster('drain_hp', p.x + 1, p.y, atk=5)
         g.monsters = [m]
         g._monster_act(m)
-        self.assertEqual(p.base_max_hp, 96)     # -4%
+        self.assertEqual(p.strength, 96)        # 力量 -4% (生命与攻击随之下降)
         self.assertLessEqual(p.hp, p.max_hp)
         self.assertEqual(g.grid[p.y][p.x], FLOOR)
 
@@ -375,8 +381,8 @@ class MonsterVarietyTest(unittest.TestCase):
         g = Game(seed=2)
         _open_arena(g)
         p = g.player
-        p.base_max_mp = 100
-        p.mp = 50
+        p.intellect = 100
+        p.hp = p.max_hp
         atk0 = p.atk
         m = _skill_monster('hex', p.x + 1, p.y, atk=5)
         g.monsters = [m]
@@ -387,7 +393,7 @@ class MonsterVarietyTest(unittest.TestCase):
         g2 = Game(seed=2)
         _open_arena(g2)
         p2 = g2.player
-        p2.base_max_mp = 100
+        p2.intellect = 200
         p2.mp = 50
         m2 = _skill_monster('mana_burn', p2.x + 1, p2.y, atk=5)
         g2.monsters = [m2]
@@ -406,11 +412,13 @@ class MonsterVarietyTest(unittest.TestCase):
         self.assertEqual(g.grid[p.y][p.x], FLOOR)
 
     def test_monsters_get_traits_at_depth(self):
+        from game.data.monsters import RANGE_DEPTH_STEP
         rng = random.Random(5)
         tpl = TEMPLATE_BY_NAME['石像鬼']
         m = make_monster(rng, tpl, 8, 0, 0)
         self.assertEqual(m.revives, 1)          # 石像鬼深层多条命
-        self.assertGreaterEqual(m.attack_range, 3)
+        deep = make_monster(rng, tpl, RANGE_DEPTH_STEP, 0, 0)
+        self.assertGreaterEqual(deep.attack_range, 3)
 
     def test_bestiary_records_traits(self):
         g = Game(seed=2)

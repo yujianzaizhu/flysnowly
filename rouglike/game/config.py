@@ -3,7 +3,7 @@
 
 MAP_W, MAP_H = 64, 20
 FOV_RADIUS = 8
-MAX_DEPTH = 10
+MAX_DEPTH = 30
 MAX_SKILLS = 6
 WALL, FLOOR, STAIRS = '#', '.', '>'
 HAZARD = '~'                # 危险地面 (酸液): 踩到会受伤
@@ -16,8 +16,10 @@ PROMOTION_LEVELS = (5, 10, 15)
 SKILL_REROLL_BASE = 15
 SHOP_REFRESH_BASE = 12
 
-# 技能分类等级上限: 通用 / 专属 / 隐藏 / 种族 / 职业本命被动
-MAX_SKILL_LEVELS = {'generic': 3, 'class': 5, 'hidden': 10, 'race': 5, 'heart': 5}
+# 技能分类等级上限: 通用 / 专属 / 隐藏 / 种族 (均最高 10 级); 职业本命被动每 5 级自动 +1 (最高 5 级)
+MAX_SKILL_LEVELS = {'generic': 10, 'class': 10, 'hidden': 10, 'race': 10, 'heart': 5}
+# 每次转职可学习的技能数量 (可替换已有技能)
+SKILLS_PER_PROMOTION = 2
 SKILL_LEVEL_GROWTH = 0.15   # 技能每升 1 级, 数值效果 +15%
 SKILL_CAT_LABELS = {'generic': '通用', 'class': '专属', 'hidden': '隐藏', 'race': '种族', 'heart': '职业'}
 

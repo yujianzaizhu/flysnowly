@@ -2,12 +2,14 @@
 """等级成长、转职、技能学习与升级规则。"""
 
 from ..config import (HEART_LEVEL_STEP, MAX_SKILL_LEVELS, PROMOTION_LEVELS, SKILL_REROLL_BASE)
+from ..data.attributes import (ATTR_IDS, ATTR_LABELS, KEY_LEVEL_ATTR_GAIN, NORMAL_LEVEL_ATTR_MAX,
+                               NORMAL_LEVEL_ATTR_MIN, NORMAL_LEVEL_ATTR_PICKS)
 from ..data.classes import BASE_CLASSES, CLASS_LINEAGE, CLASSES
 from ..data.skills import HEART_BY_LINEAGE, SKILLS
 from .skills import passive_mods
 
 # 关键等级 (转职) 的属性奖励
-KEY_LEVEL_GAINS = {'base_max_hp': 24, 'base_atk': 5, 'base_df': 2, 'base_max_mp': 8}
+KEY_LEVEL_GAINS = dict(KEY_LEVEL_ATTR_GAIN)
 
 
 def promotion_options(player, lvl):
@@ -32,28 +34,27 @@ def apply_key_level_up(player):
 
 
 def apply_normal_level_up(player, rng):
-    """普通升级: 随机两项属性提升并小回复, 返回提升描述文本。"""
-    picked = rng.sample(['hp', 'atk', 'df', 'mp'], 2)
+    """普通升级: 随机提升 2 项属性 (力量/敏捷/智力) 并小回复, 返回提升描述文本。"""
+    picked = rng.sample(ATTR_IDS, NORMAL_LEVEL_ATTR_PICKS)
     parts = []
     for stat in picked:
-        if stat == 'hp':
-            v = rng.randint(10, 16)
-            player.base_max_hp += v
-            parts.append(f'生命 +{v}')
-        elif stat == 'atk':
-            v = rng.randint(2, 3)
-            player.base_atk += v
-            parts.append(f'攻击 +{v}')
-        elif stat == 'df':
-            player.base_df += 1
-            parts.append('防御 +1')
-        else:
-            v = rng.randint(4, 7)
-            player.base_max_mp += v
-            parts.append(f'法力 +{v}')
+        v = rng.randint(NORMAL_LEVEL_ATTR_MIN, NORMAL_LEVEL_ATTR_MAX)
+        setattr(player, stat, getattr(player, stat) + v)
+        parts.append(f'{ATTR_LABELS[stat]} +{v}')
     heal = min(max(1, player.max_hp // 4), player.max_hp - player.hp)
     player.hp += heal
     return ', '.join(parts)
+
+
+def apply_attribute_gain(player, stat, value):
+    """药剂/奖励: 提升基础属性, 或永久写入属性修正 (hp / max_mp)。"""
+    if stat in ATTR_IDS:
+        setattr(player, stat, getattr(player, stat) + value)
+    else:
+        player.mods[stat] = player.mods.get(stat, 0) + value
+    player.hp = min(player.hp, player.max_hp)
+    player.mp = min(player.mp, player.max_mp)
+    return value
 
 
 # ---------------- 技能 ----------------
@@ -111,20 +112,20 @@ def max_skill_level(sid):
 
 
 def roll_skill_options(player, class_id, rng):
-    """为指定职业随机抽取 3 个未拥有的专属技能选项。"""
+    """为指定职业随机抽取 3 个未拥有的技能选项 (专属技能优先, 不足时用通用技能补齐)。"""
     pool = [sid for sid in CLASSES[class_id]['skills'] if sid not in player.skills]
     if len(pool) < 3:
         extra = [sid for sid in SKILLS if sid not in player.skills and sid not in pool
-                 and SKILLS[sid].get('cat') in ('class', 'generic')]
+                 and SKILLS[sid].get('cat') == 'generic']
         pool += extra
     return rng.sample(pool, min(3, len(pool)))
 
 
 def _apply_passive_delta(player, sid, old_level, new_level):
     old_mods = passive_mods(sid, old_level) if old_level > 0 else {}
-    new_mods = passive_mods(sid, new_level)
-    for k in new_mods:
-        player.mods[k] = player.mods.get(k, 0) - old_mods.get(k, 0) + new_mods[k]
+    new_mods = passive_mods(sid, new_level) if new_level > 0 else {}
+    for k in set(old_mods) | set(new_mods):
+        player.mods[k] = player.mods.get(k, 0) - old_mods.get(k, 0) + new_mods.get(k, 0)
     player.hp = min(player.hp, player.max_hp)
     player.mp = min(player.mp, player.max_mp)
 
@@ -154,6 +155,26 @@ def upgrade_skill(player, sid):
     if sk['type'] == 'passive':
         _apply_passive_delta(player, sid, lvl, lvl + 1)
     return 'upgraded', sk
+
+
+def forget_skill(player, sid):
+    """遗忘 (替换) 一个技能: 移除技能并回退其被动加成; 职业本命被动不可遗忘。"""
+    if sid not in player.skills:
+        return False
+    sk = SKILLS[sid]
+    if sk.get('cat') == 'heart':
+        return False
+    lvl = skill_level(player, sid)
+    if sk['type'] == 'passive':
+        _apply_passive_delta(player, sid, lvl, 0)
+    player.skills.remove(sid)
+    player.skill_levels.pop(sid, None)
+    return True
+
+
+def replaceable_skills(player):
+    """可被替换 (遗忘) 的技能列表 (不含职业本命被动)。"""
+    return [sid for sid in player.skills if SKILLS[sid].get('cat') != 'heart']
 
 
 def skill_reroll_cost(rerolls):

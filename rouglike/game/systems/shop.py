@@ -45,8 +45,7 @@ def skill_upgrade_cost(sid, level, depth):
 
 
 def _add_skill_item(stock, player, depth, rng, cat):
-    if progression.skill_slots_used(player) >= MAX_SKILLS:
-        return False
+    """商店出售新技能 (技能栏已满也可以买, 购买时可选择遗忘一个已有技能)。"""
     if cat == 'hidden':
         if player.lvl < HIDDEN_SKILL_LEVEL or not player.cls:
             return False
@@ -150,8 +149,7 @@ def purchase_block_reason(player, item):
     if kind == 'skill':
         if item['sid'] in player.skills:
             return '你已经学会了这个技能。'
-        if progression.skill_slots_used(player) >= MAX_SKILLS:
-            return f'技能栏已满 (最多 {MAX_SKILLS} 个技能)。'
+        # 技能栏已满时允许购买, 购买过程会进入「替换技能」面板 (遗忘一个已有技能)
     if kind == 'skill_upgrade':
         if item['sid'] not in player.skills:
             return '你还未学会这个技能。'
@@ -179,11 +177,7 @@ def buy(player, item):
             player.gold += refund
             msg += f' (换下的 {equip_sys.full_name(old)} 卖出, 回收 {refund} 金币)'
     elif kind == 'elixir':
-        setattr(player, item['stat'], getattr(player, item['stat']) + item['value'])
-        if item['stat'] == 'base_max_hp':
-            player.hp += item['value']
-        elif item['stat'] == 'base_max_mp':
-            player.mp += item['value']
+        progression.apply_attribute_gain(player, item['stat'], item['value'])
     elif kind == 'skill':
         result, sk = progression.learn_skill(player, item['sid'])
         if result == 'learned':

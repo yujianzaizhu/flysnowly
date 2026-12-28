@@ -93,6 +93,12 @@ def bot_action(game, shop_done):
         for sid in actives:
             if skill_usable(game, sid, adj):
                 return str(actives.index(sid) + 1)
+    # 远程普通攻击 (~): 游侠 4 格 / 法师 3 格, 射程内有可见敌人时用 ~ 攻击
+    if p.attack_range > 1 and game._nearest_visible(p.attack_range) is not None:
+        for sid in actives:
+            if skill_usable(game, sid, adj):
+                return str(actives.index(sid) + 1)
+        return '~'
     if orth:
         target = min(orth, key=lambda m: m.hp)
         return DIR_FROM_TO[(target.x - p.x, target.y - p.y)]
@@ -187,7 +193,7 @@ def compare_key(game, ov):
     return 'q'
 
 
-def run_game(seed, max_steps=40000):
+def run_game(seed, max_steps=200000):
     game = Game(seed=seed)
     shop_done = set()
     forge_tried = set()
@@ -211,6 +217,9 @@ def run_game(seed, max_steps=40000):
                 game.step(digit if digit else 'q')
             elif ov['type'] == 'compare':
                 game.step(compare_key(game, ov))
+            elif ov['type'] == 'replace':
+                # 技能栏已满: 遗忘第一个可替换技能来学习新技能
+                game.step('1')
             elif ov['type'] == 'bag':
                 game.step('q')
             elif ov['type'] == 'sell':

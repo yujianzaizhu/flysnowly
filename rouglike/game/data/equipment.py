@@ -60,12 +60,22 @@ SLOT_MAIN_STATS = {
 }
 
 # 附加词缀池 (白银·普通 基准值)
+# 回血/回蓝类词缀 (hp_regen / mp_regen / lifesteal_* / mp_on_kill_pct) 数值为调整前的 0.2 倍左右
+REGEN_SCALE = 0.2
 AFFIX_POOL = {
     'atk': 1, 'df': 1, 'hp_pct': 3, 'max_mp': 5, 'crit': 3, 'crit_mult': 8,
-    'dodge': 2, 'dmg_reduce': 3, 'spell_pct': 4, 'lifesteal_kill': 3,
-    'mp_regen': 1, 'atk_pct': 3, 'thorns': 5, 'execute': 8, 'hp_regen': 1,
-    'lifesteal_hit': 2, 'mana_shield': 3,
+    'dodge': 2, 'dmg_reduce': 3, 'spell_pct': 4, 'lifesteal_kill': 3 * REGEN_SCALE,
+    'mp_regen': 1 * REGEN_SCALE, 'atk_pct': 3, 'thorns': 5, 'execute': 8,
+    'hp_regen': 1 * REGEN_SCALE, 'lifesteal_hit': 2 * REGEN_SCALE, 'mana_shield': 3,
+    # 属性词缀 (力量/敏捷/智力, 生成时再乘以 ATTR_AFFIX_SCALE) 与 法伤 / 技能暴击
+    'strength': 1, 'dexterity': 1, 'intellect': 1, 'magic': 1, 'skill_crit': 2,
 }
+# 属性词缀的缩放系数 (属性是强数值, 只取一半)
+ATTR_AFFIX_SCALE = 0.5
+ATTR_MOD_KEYS = ('strength', 'dexterity', 'intellect')
+# 百分比类词缀 (暴击/暴伤/闪避/减伤/攻防血百分比/法术伤害等) 的成长系数:
+# 只按等阶/品质倍率的很小一部分线性增长, 否则高层神器会把百分比堆到几百 %
+PCT_AFFIX_GROWTH = 0.13
 
 # 各等阶/部位可出现的装备名称 (同名唯一)
 EQUIP_NAMES = {
@@ -114,6 +124,8 @@ EQUIP_NAMES = {
 # 各层商店出现各等阶装备的权重 (高层商店更强更贵)
 # 套装: 每套 5 件 (武器/头盔/衣服/裤子/鞋子), 集齐 2 / 4 / 5 件获得额外加成
 # bonus2 / bonus4 为属性加成, bonus5 为特殊效果 (effect5 为效果说明)
+# 注: 回血/回蓝类数值 (hp_regen / mp_regen / hp_regen_pct / mp_on_kill_pct / lifesteal_*)
+#     已按 REGEN_SCALE (0.2) 下调
 SETS = {
     'flame': {
         'name': '炎龙', 'color': 'bright_red',
@@ -130,8 +142,8 @@ SETS = {
                    'pants': '磐石护腿', 'shoes': '磐石战靴'},
         'bonus2': {'hp_pct': 12},
         'bonus4': {'dmg_reduce': 10, 'df_pct': 15},
-        'bonus5': {'hp_regen_pct': 4},
-        'effect5': '不灭之躯: 每回合回复 4% 最大生命',
+        'bonus5': {'hp_regen_pct': 4 * REGEN_SCALE},
+        'effect5': '不灭之躯: 每回合回复 0.8% 最大生命',
     },
     'gale': {
         'name': '疾风', 'color': 'bright_green',
@@ -147,15 +159,15 @@ SETS = {
         'pieces': {'weapon': '奥术法杖', 'helmet': '奥术头冠', 'armor': '奥术长袍',
                    'pants': '奥术护腿', 'shoes': '奥术便鞋'},
         'bonus2': {'spell_pct': 15},
-        'bonus4': {'mp_pct': 20, 'mp_regen': 2},
-        'bonus5': {'mp_on_kill_pct': 5},
-        'effect5': '魔力回响: 击杀怪物回复 5% 最大法力',
+        'bonus4': {'mp_pct': 20, 'mp_regen': 2 * REGEN_SCALE},
+        'bonus5': {'mp_on_kill_pct': 5 * REGEN_SCALE},
+        'effect5': '魔力回响: 击杀怪物回复 1% 最大法力',
     },
     'night': {
         'name': '夜影', 'color': 'bright_magenta',
         'pieces': {'weapon': '夜影之刃', 'helmet': '夜影面具', 'armor': '夜影斗篷',
                    'pants': '夜影护腿', 'shoes': '夜影之靴'},
-        'bonus2': {'crit': 8, 'lifesteal_hit': 3},
+        'bonus2': {'crit': 8, 'lifesteal_hit': 3 * REGEN_SCALE},
         'bonus4': {'dodge': 10, 'execute': 20},
         'bonus5': {'revive_once': 1},
         'effect5': '暗影不灭: 每层首次受到致命伤害时复活并回复 30% 生命',
@@ -166,15 +178,23 @@ SET_BY_NAME = {name: sid for sid, s in SETS.items() for name in s['pieces'].valu
 SET_PIECE_CHANCE = 0.28   # 生成装备时成为套装部件的概率
 
 # 各层商店出现各等阶装备的权重 (高层商店更强更贵)
+# 键为深度区间起点: 取 <= 当前层数的最大键
 TIER_WEIGHTS = {
     1: {'silver': 1.0},
     2: {'silver': 1.0},
     3: {'silver': 0.5, 'gold': 1.0},
-    4: {'silver': 0.5, 'gold': 1.0},
+    4: {'silver': 0.3, 'gold': 1.0},
     5: {'gold': 0.8, 'epic': 1.0},
-    6: {'gold': 0.8, 'epic': 1.0},
+    6: {'gold': 0.6, 'epic': 1.0},
     7: {'gold': 0.4, 'epic': 0.8, 'legendary': 1.0},
     8: {'gold': 0.4, 'epic': 0.8, 'legendary': 1.0},
     9: {'epic': 0.8, 'legendary': 0.9, 'god': 1.0},
-    10: {'epic': 0.8, 'legendary': 0.9, 'god': 1.0},
+    10: {'epic': 0.7, 'legendary': 0.9, 'god': 1.0},
+    12: {'epic': 0.6, 'legendary': 1.0, 'god': 0.8},
+    15: {'epic': 0.4, 'legendary': 0.8, 'god': 1.0},
+    18: {'epic': 0.3, 'legendary': 0.7, 'god': 1.0},
+    21: {'legendary': 0.5, 'god': 1.0},
+    24: {'legendary': 0.4, 'god': 1.0},
+    27: {'legendary': 0.3, 'god': 1.0},
+    30: {'legendary': 0.25, 'god': 1.0},
 }

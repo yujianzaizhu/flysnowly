@@ -22,13 +22,13 @@ class ProgressionTest(unittest.TestCase):
     def test_normal_level_up_raises_two_random_stats(self):
         g = Game(seed=1)
         p = g.player
-        before = (p.base_max_hp, p.base_atk, p.base_df, p.base_max_mp)
+        before = (p.strength, p.dexterity, p.intellect)
         p.exp = p.exp_next - 1
         g._gain_exp(1)
-        after = (p.base_max_hp, p.base_atk, p.base_df, p.base_max_mp)
-        changed = [i for i in range(4) if after[i] != before[i]]
+        after = (p.strength, p.dexterity, p.intellect)
+        changed = [i for i in range(3) if after[i] != before[i]]
         self.assertEqual(p.lvl, 2)
-        self.assertEqual(len(changed), 2)
+        self.assertEqual(len(changed), 2)      # 随机提升 2 项属性 (力量/敏捷/智力)
         self.assertEqual(p.exp_next, exp_for_level(2))
 
     def test_level_5_promotion_and_skill_reroll(self):
@@ -44,6 +44,7 @@ class ProgressionTest(unittest.TestCase):
         g.step('1')
         self.assertEqual(p.cls, 'warrior')
         self.assertEqual(g.overlay['type'], 'skill')
+        self.assertEqual(g.overlay['picks'], 2)      # 每次转职可学习 2 个技能
         self.assertEqual(len(g.overlay['options']), 3)
         for sid in g.overlay['options']:
             self.assertIn(sid, CLASSES['warrior']['skills'])
@@ -63,6 +64,9 @@ class ProgressionTest(unittest.TestCase):
         self.assertEqual(p.gold, 100 - SKILL_REROLL_BASE - (SKILL_REROLL_BASE + 10))
 
         g.step('1')
+        self.assertEqual(g.overlay['type'], 'skill')   # 还可再学 1 个
+        self.assertEqual(g.overlay['picks'], 1)
+        g.step('q')                                    # 跳过剩余技能
         self.assertIsNone(g.overlay)
         from game.systems import progression
         # 转职额外自动获得职业技能被动 (不占技能栏): 1 个技能栏位 + 不屈之心
@@ -81,7 +85,8 @@ class ProgressionTest(unittest.TestCase):
         p = g.player
         _level_player_to(g, 5)
         g.step('1')  # 战士
-        g.step('1')  # 选技能
+        g.step('1')  # 选技能 1/2
+        g.step('q')  # 跳过第 2 个技能
 
         _level_player_to(g, 10)
         self.assertEqual(p.lvl, 10)
@@ -91,6 +96,7 @@ class ProgressionTest(unittest.TestCase):
         self.assertEqual(p.cls, 'berserker')
         self.assertEqual(g.overlay['type'], 'skill')
         g.step('1')
+        g.step('q')
         from game.systems import progression
         self.assertEqual(progression.skill_slots_used(p), 2)   # 职业技能不占技能栏
 
@@ -100,19 +106,47 @@ class ProgressionTest(unittest.TestCase):
         self.assertEqual(p.cls, 'wargod')
         self.assertEqual(g.overlay['type'], 'skill')
         g.step('1')
+        g.step('q')
         self.assertEqual(progression.skill_slots_used(p), 3)
         self.assertIsNone(g.overlay)
 
+    def test_promotion_learns_two_skills_and_can_replace(self):
+        from game.systems import progression
+        g = Game(seed=2)
+        p = g.player
+        _level_player_to(g, 5)
+        g.step('1')
+        g.step('1')
+        self.assertEqual(g.overlay['type'], 'skill')
+        g.step('1')                              # 第二个技能
+        self.assertIsNone(g.overlay)
+        self.assertEqual(progression.skill_slots_used(p), 2)
+        self.assertIn('heart_warrior', p.skills)
+
+        # 技能栏塞满后, 转职学习新技能会进入替换面板
+        g.player.skills += ['agility', 'precision', 'snipe', 'volley']
+        g.player.skill_levels.update({s: 1 for s in ('agility', 'precision', 'snipe', 'volley')})
+        self.assertEqual(progression.skill_slots_used(p), 6)
+        g.overlay = {'type': 'skill', 'cls': 'warrior', 'options': ['battle_cry'], 'rerolls': 0,
+                     'picks': 1, 'note': ''}
+        g.step('1')
+        self.assertEqual(g.overlay['type'], 'replace')
+        old_skill = progression.replaceable_skills(p)[0]
+        g.step('1')                              # 遗忘第一个可替换技能
+        self.assertNotIn(old_skill, p.skills)
+        self.assertIn('battle_cry', p.skills)
+        self.assertEqual(progression.skill_slots_used(p), 6)
+        self.assertIsNone(g.overlay)
+
     def test_key_level_stats(self):
-        from game.systems.progression import KEY_LEVEL_GAINS
+        from game.data.attributes import KEY_LEVEL_ATTR_GAIN
         g = Game(seed=4)
         p = g.player
-        before = (p.base_max_hp, p.base_atk, p.base_df, p.base_max_mp)
+        before = (p.strength, p.dexterity, p.intellect)
         _level_player_to(g, 5)
-        self.assertEqual(p.base_max_hp, before[0] + KEY_LEVEL_GAINS['base_max_hp'])
-        self.assertEqual(p.base_atk, before[1] + KEY_LEVEL_GAINS['base_atk'])
-        self.assertEqual(p.base_df, before[2] + KEY_LEVEL_GAINS['base_df'])
-        self.assertEqual(p.base_max_mp, before[3] + KEY_LEVEL_GAINS['base_max_mp'])
+        self.assertEqual(p.strength, before[0] + KEY_LEVEL_ATTR_GAIN['strength'])
+        self.assertEqual(p.dexterity, before[1] + KEY_LEVEL_ATTR_GAIN['dexterity'])
+        self.assertEqual(p.intellect, before[2] + KEY_LEVEL_ATTR_GAIN['intellect'])
         self.assertEqual(p.mp, p.max_mp)
 
     def test_skill_categories_and_max_levels(self):
@@ -140,17 +174,35 @@ class ProgressionTest(unittest.TestCase):
         self.assertEqual(p.mods['hp_pct'], 18)
         for _ in range(10):
             progression.upgrade_skill(p, 'toughness')
-        self.assertEqual(progression.skill_level(p, 'toughness'), 5)  # 专属技能上限 5 级
+        self.assertEqual(progression.skill_level(p, 'toughness'), 10)  # 专属技能上限 10 级
         result, _ = progression.upgrade_skill(p, 'toughness')
         self.assertEqual(result, 'maxed')
 
-    def test_generic_skill_max_three(self):
+    def test_generic_skill_max_ten(self):
         from game.systems import progression
         g = Game(seed=4)
         g._learn_skill('g_sharp')
-        for _ in range(5):
+        for _ in range(15):
             progression.upgrade_skill(g.player, 'g_sharp')
-        self.assertEqual(progression.skill_level(g.player, 'g_sharp'), 3)
+        self.assertEqual(progression.skill_level(g.player, 'g_sharp'), 10)
+
+    def test_forget_skill_reverts_passive_mods(self):
+        from game.systems import progression
+        g = Game(seed=4)
+        p = g.player
+        g._learn_skill('toughness')
+        self.assertEqual(p.mods['hp_pct'], 16)
+        self.assertTrue(progression.forget_skill(p, 'toughness'))
+        self.assertNotIn('toughness', p.skills)
+        self.assertEqual(p.mods['hp_pct'], 0)
+        self.assertEqual(p.mods['df'], 0)
+        # 职业本命被动不可遗忘
+        self._promote_heart(p, 'heart_warrior')
+        self.assertFalse(progression.forget_skill(p, 'heart_warrior'))
+
+    def _promote_heart(self, p, sid):
+        from game.systems import progression
+        progression.learn_skill(p, sid)
 
 
 class HeartSkillTest(unittest.TestCase):
@@ -164,7 +216,7 @@ class HeartSkillTest(unittest.TestCase):
         p.exp = p.exp_next - 1
         g._gain_exp(1)
         g.step(str(pick))
-        g.step('1')
+        g.step('q')          # 跳过技能选择, 只保留转职赠送的本命被动
 
     def test_heart_granted_by_lineage(self):
         for pick, expected in ((1, 'heart_warrior'), (2, 'heart_mage'), (3, 'heart_ranger')):
@@ -197,6 +249,9 @@ class HeartSkillTest(unittest.TestCase):
         g = Game(seed=2)
         self._promote(g, 1)
         p = g.player
+        self.assertIn('heart_warrior', p.skills)
+        self.assertEqual(progression.skill_slots_used(p), 0)   # 职业本命被动不占技能栏
+        g._learn_skill('battle_cry')
         self.assertEqual(progression.skill_slots_used(p), 1)
         from game.systems import shop as shop_sys
         reason = shop_sys.purchase_block_reason(
@@ -207,7 +262,7 @@ class HeartSkillTest(unittest.TestCase):
         import random
         from game.core.entities import Monster
         g = Game(seed=2)
-        base = (g.player.base_atk, g.player.base_df, g.player.base_max_hp)
+        base = (g.player.atk, g.player.df, g.player.max_hp)
         self._promote(g, 1)
         p = g.player
         self.assertGreater(p.atk, base[0])
@@ -254,14 +309,47 @@ class HeartSkillTest(unittest.TestCase):
         g = Game(seed=2)
         self._promote(g, 2)
         p = g.player
-        p.mods['crit'] = 0
+        p.mods['skill_crit'] = 0
         p.mods['spell_crit'] = 100
         dummy = Monster(11, 10, '木桩', 'o', 'yellow', 10 ** 6, 10 ** 6, 1, 0, 1)
         g.monsters = [dummy]
-        _, crit_spell, _, _ = g._strike_monster(dummy, spell=True)
-        _, crit_phys, _, _ = g._strike_monster(dummy, spell=False)
-        self.assertTrue(crit_spell)
-        self.assertFalse(crit_phys)
+        spell_crits = sum(1 for _ in range(30)
+                          if g._strike_monster(dummy, dmg_type='magic', skill=True)[1])
+        phys_crits = sum(1 for _ in range(30)
+                         if g._strike_monster(dummy, dmg_type='physical', skill=True)[1])
+        self.assertGreater(spell_crits, 0)
+        self.assertEqual(phys_crits, 0)
+
+    def test_skills_cannot_crit_without_skill_crit(self):
+        """技能默认不能暴击 (属性暴击只作用于普通攻击), 学习「技能暴击」后才可暴击。"""
+        from game.core.entities import Monster
+        g = Game(seed=2)
+        self._promote(g, 1)
+        p = g.player
+        p.mods['crit'] = 100          # 属性暴击很高
+        p.mods['skill_crit'] = 0
+        dummy = Monster(11, 10, '木桩', 'o', 'yellow', 10 ** 8, 10 ** 8, 1, 0, 1)
+        g.monsters = [dummy]
+        for _ in range(30):
+            _, crit, _, _ = g._strike_monster(dummy, mult=1.0, skill=True)
+            self.assertFalse(crit)
+        p.mods['skill_crit'] = 100
+        skill_crits = sum(1 for _ in range(20)
+                          if g._strike_monster(dummy, mult=1.0, skill=True)[1])
+        self.assertGreater(skill_crits, 0)
+        # 普通攻击使用属性暴击率
+        basic_crits = sum(1 for _ in range(20)
+                          if g._strike_monster(dummy, mult=1.0)[1])
+        self.assertGreater(basic_crits, 0)
+
+    def test_promotion_grants_fov_bonus(self):
+        for pick, lineage, expected in ((1, 'warrior', 50), (2, 'mage', 100), (3, 'ranger', 50)):
+            g = Game(seed=2)
+            before = g.player.mod('fov_pct')
+            self._promote(g, pick)
+            p = g.player
+            self.assertEqual(p.mod('fov_pct'), before + expected, lineage)
+            self.assertEqual(g.player.mod('fov_pct'), expected)
 
     def test_heart_skill_range_extends_nearest_skill(self):
         from game.core.entities import Monster

@@ -145,14 +145,28 @@ class ShopStockTest(unittest.TestCase):
         self.assertEqual(progression.skill_level(p, 'g_sharp'), 1)
         self.assertEqual(p.mods['atk'], 3)
         g.step('q')
+        gold_after_first = p.gold
 
+        # 技能栏已满时可购买新技能, 但需要选择要遗忘的旧技能 (替换面板)
         p.skills = ['heavy_strike', 'whirlwind', 'battle_cry', 'toughness', 'bloodthirst', 'agility']
+        p.skill_levels = {sid: 1 for sid in p.skills}
         g._open_shop()
         ov = g.overlay
         ov['stock'] = [{'kind': 'skill', 'sid': 'g_tough', 'name': '技能·强身健体', 'desc': '', 'price': 10}]
         g.step('1')
+        self.assertEqual(g.overlay['type'], 'replace')
+        g.step('q')                        # 取消 → 不扣钱, 不学习
         self.assertNotIn('g_tough', p.skills)
-        self.assertIn('技能栏已满', ov['note'])
+        self.assertEqual(p.gold, gold_after_first)
+        self.assertEqual(g.overlay['type'], 'shop')
+        g.step('1')                        # 再买一次, 这次确认替换
+        self.assertEqual(g.overlay['type'], 'replace')
+        replaced = progression.replaceable_skills(p)[0]
+        g.step('1')
+        self.assertIn('g_tough', p.skills)
+        self.assertNotIn(replaced, p.skills)
+        self.assertEqual(p.gold, gold_after_first - 10)
+        self.assertTrue(ov['stock'][0].get('sold'))
         g.step('q')
 
     def test_buy_skill_upgrade(self):

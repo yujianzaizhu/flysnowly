@@ -1,21 +1,42 @@
 # -*- coding: utf-8 -*-
 """装备系统: 随机生成、穿戴/替换、铸造升级、价格与展示。"""
 
-from ..data.equipment import (AFFIX_POOL, EQUIP_NAMES, FORGE_BASE_COST, FORGE_LEVEL_BONUS,
-                              QUALITIES, QUALITY_INFO, SETS, SET_BY_NAME, SET_PIECE_CHANCE, SLOTS,
+from ..data.equipment import (AFFIX_POOL, ATTR_AFFIX_SCALE, ATTR_MOD_KEYS, EQUIP_NAMES,
+                              FORGE_BASE_COST, FORGE_LEVEL_BONUS, PCT_AFFIX_GROWTH, QUALITIES,
+                              QUALITY_INFO, SETS, SET_BY_NAME, SET_PIECE_CHANCE, SLOTS,
                               SLOT_LABELS, SLOT_MAIN_STATS, TIERS, TIER_WEIGHTS)
-from ..data.skills import MOD_LABELS, PCT_MODS, describe_mods
+from ..data.skills import FLOAT_MODS, MOD_LABELS, PCT_MODS, describe_mods, fmt_num
 
 # 用于价值评估的权重 (Bot 与界面展示用)
 _SCORE_WEIGHTS = {
     'atk': 10, 'atk_pct': 2, 'df': 6, 'hp_pct': 2, 'max_mp': 1, 'crit': 2, 'crit_mult': 1,
     'dodge': 2, 'dmg_reduce': 2, 'spell_pct': 2, 'lifesteal_kill': 2, 'mp_regen': 2,
     'thorns': 1, 'execute': 1, 'hp_regen': 3, 'lifesteal_hit': 2, 'mana_shield': 1,
+    'strength': 14, 'dexterity': 14, 'intellect': 14, 'magic': 8, 'hp': 1, 'skill_crit': 2,
 }
+# 小数型词缀 (回血/回蓝类): 缩放后保留 2 位小数, 不强制取整为 1
+_SMALL_MOD_KEYS = FLOAT_MODS
+# 百分比类词缀: 成长被 PCT_AFFIX_GROWTH 压平, 避免高层装备把百分比堆到几百
+_PCT_AFFIX_KEYS = PCT_MODS
+
+
+def _apply_scale(key, value, factor):
+    if key in _SMALL_MOD_KEYS:
+        return max(0.01, round(value * factor, 2))
+    return max(1, int(round(value * factor)))
+
+
+def _affix_factor(key, mult):
+    """词缀缩放系数: 百分比词缀只取倍率的一部分增长, 属性词缀减半, 其余线性。"""
+    if key in _PCT_AFFIX_KEYS:
+        return 1 + (mult - 1) * PCT_AFFIX_GROWTH
+    if key in ATTR_MOD_KEYS:
+        return mult * ATTR_AFFIX_SCALE
+    return mult
 
 
 def scale_mods(base_mods, mult):
-    return {k: (max(1, int(round(v * mult))) if v > 0 else v) for k, v in base_mods.items()}
+    return {k: (_apply_scale(k, v, mult) if v > 0 else v) for k, v in base_mods.items()}
 
 
 def recalc(item):
@@ -25,7 +46,9 @@ def recalc(item):
 
 
 def _pick_tier(rng, depth):
-    weights = TIER_WEIGHTS.get(min(10, max(1, depth)), TIER_WEIGHTS[10])
+    keys = sorted(TIER_WEIGHTS)
+    band = max(k for k in keys if k <= max(1, depth))
+    weights = TIER_WEIGHTS[band]
     tiers = list(weights)
     return rng.choices(tiers, weights=[weights[t] for t in tiers])[0]
 
@@ -70,12 +93,12 @@ def _build(rng, tier, slot, name, set_id=None):
     base_mods = {}
     main = SLOT_MAIN_STATS[slot]
     for k, v in main.items():
-        base_mods[k] = max(1, int(round(v * mult)))
+        base_mods[k] = _apply_scale(k, v, _affix_factor(k, mult))
 
     pool = [k for k in AFFIX_POOL if k not in main]
     affix_count = min(t['affixes'], len(pool))
     for k in rng.sample(pool, affix_count):
-        base_mods[k] = base_mods.get(k, 0) + max(1, int(round(AFFIX_POOL[k] * mult)))
+        base_mods[k] = base_mods.get(k, 0) + _apply_scale(k, AFFIX_POOL[k], _affix_factor(k, mult))
 
     item = {
         'kind': 'equipment', 'name': name, 'slot': slot, 'tier': tier, 'quality': quality,
@@ -213,7 +236,8 @@ def compare_text(new_item, old_item):
     for k, d in diff.items():
         label = MOD_LABELS.get(k, k)
         sign = '+' if d > 0 else '-'
-        parts.append(f'{label} {sign}{abs(d)}%' if k in PCT_MODS else f'{label} {sign}{abs(d)}')
+        text = fmt_num(abs(d))
+        parts.append(f'{label} {sign}{text}%' if k in PCT_MODS else f'{label} {sign}{text}')
     return ', '.join(parts)
 
 

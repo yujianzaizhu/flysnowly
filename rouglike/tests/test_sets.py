@@ -121,11 +121,14 @@ class SetEffectTest(unittest.TestCase):
         g = Game(seed=2)
         p = g.player
         _equip_set(p, 'rock', SET_ORDER)
-        p.hp = 10
+        rate = SETS['rock']['bonus5']['hp_regen_pct']
+        self.assertAlmostEqual(rate, 0.8)    # 每秒回血已下调到原来的 0.2 倍 (4% → 0.8%)
+        p.hp = 1
         g.monsters = []
-        g._end_player_turn()
-        expected = max(1, int(p.max_hp * SETS['rock']['bonus5']['hp_regen_pct'] / 100))
-        self.assertEqual(p.hp, 10 + expected)
+        for _ in range(5):
+            g._end_player_turn()
+        self.assertGreater(p.hp, 1)          # 小数累积后回复生命
+        self.assertLessEqual(p.hp, 1 + int(p.max_hp * rate / 100 * 5))
 
     def test_five_piece_gale_combo(self):
         g = Game(seed=2)
@@ -147,8 +150,8 @@ class SetEffectTest(unittest.TestCase):
         g = Game(seed=2)
         p = g.player
         _equip_set(p, 'arcane', SET_ORDER)
+        p.mods['max_mp'] = 100
         p.mp = 0
-        p.base_max_mp = 100
         target = Monster(11, 10, '木桩', 'o', 'yellow', 1, 1, 1, 0, 1, gold=1)
         g.monsters = [target]
         g._on_monster_killed(target)

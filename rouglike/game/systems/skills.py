@@ -2,7 +2,7 @@
 """技能规则: 目标选择与等级效果缩放。"""
 
 from ..config import SKILL_LEVEL_GROWTH
-from ..data.skills import MOD_LABELS, SKILLS, describe_mods
+from ..data.skills import DMG_LABELS, ELEMENT_LABELS, FLOAT_MODS, MOD_LABELS, SKILLS, describe_mods
 
 TARGET_LABELS = {
     'strike': '对相邻敌人',
@@ -78,6 +78,15 @@ def scale_int(value, level):
     return max(1, int(round(value * level_factor(level))))
 
 
+def scale_value(key, value, level):
+    """按技能等级缩放 (小数型修正保留小数, 避免 0.2 被取整成 1)。"""
+    if not value:
+        return 0
+    if key in FLOAT_MODS:
+        return max(0.1, round(value * level_factor(level), 2))
+    return scale_int(value, level)
+
+
 def scale_mult(mult, level):
     return mult * level_factor(level)
 
@@ -96,7 +105,19 @@ def passive_mods(sid, level):
     sk = SKILLS.get(sid)
     if not sk or sk['type'] != 'passive':
         return {}
-    return {k: scale_int(v, level) for k, v in sk['mods'].items()}
+    return {k: scale_value(k, v, level) for k, v in sk['mods'].items()}
+
+
+def skill_type_label(sk):
+    """技能类型标签 (用于界面显示): 真实 / 法术·火 / 物理 / 被动 等。"""
+    if sk['type'] != 'active':
+        return '被动'
+    dmg = sk.get('dmg_type', 'physical')
+    label = DMG_LABELS.get(dmg, dmg)
+    element = ELEMENT_LABELS.get(sk.get('element'))
+    if element:
+        label += f'·{element}'
+    return label
 
 
 def describe_skill(sid, level=1, range_bonus=0):
@@ -142,6 +163,6 @@ def describe_skill(sid, level=1, range_bonus=0):
     if kind == 'multi':
         parts.append(f'最多 {sk.get("count", 3)} 个目标')
     target = TARGET_LABELS.get(kind)
-    prefix = f'{target}: ' if target else ''
+    dmg_label = skill_type_label(sk)
+    prefix = f'[{dmg_label}] ' + (f'{target}: ' if target else '')
     return prefix + ', '.join(parts) if parts else sk.get('desc', '')
-

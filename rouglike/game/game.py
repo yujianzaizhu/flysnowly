@@ -16,16 +16,18 @@ import random
 from collections import deque
 
 from .config import (FLOOR, FOV_RADIUS, HAZARD, HAZARD_DMG_PCT, LOG_LINES, MAP_H, MAP_W,
-                     MAX_SKILLS, POTION_STACK, SKILL_CAT_LABELS, STAIRS, WALL, exp_for_level)
+                     MAX_SKILLS, POTION_STACK, SKILL_CAT_LABELS, SKILLS_PER_PROMOTION, STAIRS,
+                     WALL, exp_for_level)
 from .core import dungeon
 from .core.dungeon import generate_level
 from .core.entities import Item, Player
 from .core.fov import compute_visible, has_los as _has_los
 from .core.geometry import DIRS
-from .data.classes import CLASSES
+from .data.attributes import ATTR_LABELS, PROMOTION_FOV_PCT
+from .data.classes import CLASS_LINEAGE, CLASSES
 from .data.monsters import (AGGRO_BASE, AGGRO_DEPTH_STEP, AGGRO_MAX, GRADES, MONSTER_DEATHRATTLES,
                             MONSTER_SKILLS, display_color)
-from .data.skills import SKILLS
+from .data.skills import DMG_LABELS, SKILLS
 from .systems import combat, equipment as equip_sys, progression, skills as skill_sys, shop as shop_sys
 
 OVERLAY_CLASS = 'class'
@@ -38,6 +40,8 @@ OVERLAY_BESTIARY = 'bestiary'
 OVERLAY_COMPARE = 'compare'
 OVERLAY_BAG = 'bag'
 OVERLAY_SELL = 'sell'
+OVERLAY_REPLACE = 'replace'
+RANGED_KEYS = ('~', '`')   # 远程普通攻击 (游侠 / 法师)
 
 
 class Game:
@@ -129,6 +133,20 @@ class Game:
             dr = MONSTER_DEATHRATTLES.get(m.deathrattle, {})
             traits.append({'name': f'亡语·{dr.get("name", m.deathrattle)}', 'type': '特性',
                            'desc': dr.get('desc', '死亡时触发效果')})
+        # 抗性类特性 (针对不同职业的物理/法术/真实伤害)
+        for value, name, desc in (
+                (m.phys_res, '物理抗性', '受到的物理伤害 -{}%'),
+                (m.magic_res, '魔法抗性', '受到的法术伤害 -{}%'),
+                (m.elem_res, '元素抗性', '火/冰/雷元素伤害额外 -{}%'),
+                (m.crit_res, '暴击减免', '受到的暴击伤害 -{}%'),
+                (m.heal_res, '重伤', '被攻击时目标的吸血/回复 -{}%'),
+                (m.ranged_dodge, '远程闪避', '对 2 格以外的远程攻击额外闪避 {}%'),
+                (m.phys_refract, '物理折射', '攻击距离每多 1 格, 物理伤害 -{}%'),
+                (m.magic_refract, '魔法折射', '施法距离每多 1 格, 法术伤害 -{}%'),
+                (m.magic_reflect, '魔法反射', '{}% 概率反射 30% 的法术伤害给施法者'),
+                (m.regen, '再生', '每回合回复 {}% 最大生命')):
+            if value:
+                traits.append({'name': name, 'type': '特性', 'desc': desc.format(value)})
         skills = traits + skills
         kind_label = {'midboss': '道中boss', 'hidden_boss': '隐藏boss', 'final_boss': '最终boss'}.get(m.kind, '')
         entry = {
@@ -159,22 +177,20 @@ class Game:
                 return
         p.debuffs.append({'key': key, 'value': value, 'turns': turns + 1})
 
-    _DRAIN_FLOORS = {'base_max_hp': 20, 'base_max_mp': 0, 'base_atk': 3, 'base_df': 1}
+    _DRAIN_FLOORS = {'strength': 2, 'dexterity': 2, 'intellect': 2}
 
     def _drain_stat(self, stat, pct):
-        """永久降低玩家某项基础属性上限; 返回实际降低的数值。"""
+        """永久降低玩家某项基础属性 (力量/敏捷/智力); 返回实际降低的数值。"""
         p = self.player
         cur = getattr(p, stat)
         loss = max(1, int(cur * pct / 100))
-        new = max(self._DRAIN_FLOORS.get(stat, 0), cur - loss)
+        new = max(self._DRAIN_FLOORS.get(stat, 1), cur - loss)
         loss = cur - new
         if loss <= 0:
             return 0
         setattr(p, stat, new)
-        if stat == 'base_max_hp':
-            p.hp = min(p.hp, p.max_hp)
-        elif stat == 'base_max_mp':
-            p.mp = min(p.mp, p.max_mp)
+        p.hp = min(p.hp, p.max_hp)
+        p.mp = min(p.mp, p.max_mp)
         return loss
 
     def _handle_player_death(self, source, text=None):
@@ -306,6 +322,9 @@ class Game:
             else:
                 self.add_msg('没有对应的主动技能。', 'gray')
             return self.status
+        if k in RANGED_KEYS:
+            self._player_ranged_attack()
+            return self.status
         if k in DIRS:
             dx, dy = DIRS[k]
             self._player_act(dx, dy)
@@ -371,42 +390,77 @@ class Game:
 
     # ---------- 玩家攻击与击杀 ----------
 
-    def _player_attack(self, m):
+    def _player_ranged_attack(self):
+        """远程普通攻击 (~ 键): 游侠 4 格 / 法师 3 格, 战士只能近战。"""
+        p = self.player
+        rng_max = p.attack_range
+        if rng_max <= 1:
+            self.add_msg('你的职业只能近身攻击 (走向怪物即可攻击)。', 'gray')
+            return
+        m = self._nearest_visible(rng_max)
+        if m is None:
+            self.add_msg(f'{rng_max} 格内没有可以攻击的敌人。', 'gray')
+            return
+        self._player_attack(m, ranged=True)
+        self._end_player_turn()
+
+    def _player_attack(self, m, ranged=False):
+        p = self.player
         self._record_bestiary(m)
-        total, crit, healed, dodged = self._strike_monster(m, mult=1.0)
+        dmg_type = p.basic_dmg_type if ranged else 'physical'
+        total, crit, healed, dodged = self._strike_monster(m, mult=1.0, dmg_type=dmg_type, ranged=ranged)
+        label = DMG_LABELS.get(dmg_type, dmg_type)
         if dodged and total == 0:
-            self.add_msg(f'{m.name} 闪避了你的攻击!', 'gray')
+            self.add_msg(f'{m.name} 闪避了你的{label}攻击!', 'gray')
         else:
             mark = '暴击! ' if crit else ''
-            self.add_msg(f'{mark}你攻击 {m.name}, 造成 {total} 点伤害。', 'bright_yellow' if crit else 'bright_white')
+            self.add_msg(f'{mark}你对 {m.name} 造成 {total} 点{label}伤害。',
+                         'bright_yellow' if crit else 'bright_white')
         if healed > 0:
             self.add_msg(f'你吸取了 {healed} 点生命。', 'bright_green')
         if m.hp <= 0:
             self._on_monster_killed(m)
 
-    def _strike_monster(self, m, mult=1.0, bonus=0, spell=False, hits=1, drain=0, def_scale=0):
+    def _strike_monster(self, m, mult=1.0, bonus=0, dmg_type='physical', elemental=False,
+                        hits=1, drain=0, def_scale=0, skill=False, ranged=False):
         """对单个怪物进行一次或多次攻击结算。
 
+        dmg_type: physical 物理 / magic 法术 / true 真实 (无视防御与抗性)。
+        skill=True 表示由技能造成: 技能默认不能暴击, 只有 skill_crit / spell_crit 才生效;
+        普通攻击使用属性暴击率 (crit_chance)。
+        ranged=True 表示远程攻击 (会额外受到目标的 ranged_dodge 影响)。
         返回 (总伤害, 是否暴击, 吸血回复量, 是否出现闪避)。
         """
         p = self.player
         total = 0
         crit = False
         dodged = False
+        distance = max(abs(m.x - p.x), abs(m.y - p.y))
+        attack_value = p.magic if dmg_type == 'magic' else p.atk
+        base_bonus = bonus + p.df * def_scale
 
         def one_hit(mult_):
             nonlocal total, crit, dodged
             if m.hp <= 0:
                 return
-            if m.dodge > 0 and self.rng.randint(1, 100) <= min(60, m.dodge):
+            dodge_chance = m.dodge + (m.ranged_dodge if ranged and distance > 1 else 0)
+            if dodge_chance > 0 and self.rng.randint(1, 100) <= min(75, dodge_chance):
                 dodged = True
                 return
+            if skill:
+                crit_chance = p.mod('skill_crit') + (p.mod('spell_crit') if dmg_type == 'magic' else 0)
+            else:
+                crit_chance = p.crit_chance + (p.mod('spell_crit') if dmg_type == 'magic' else 0)
+            resist = m.phys_res if dmg_type == 'physical' else (
+                m.magic_res if dmg_type == 'magic' else 0)
+            refract = m.phys_refract if dmg_type == 'physical' else (
+                m.magic_refract if dmg_type == 'magic' else 0)
             dmg, is_crit = combat.roll_hit(
-                p.atk, m.df, self.rng, mult=mult_, bonus=bonus + p.df * def_scale,
-                spell_pct=p.mod('spell_pct') if spell else 0,
+                attack_value, m.df, self.rng, mult=mult_, bonus=base_bonus, dmg_type=dmg_type,
+                resist=resist, elem_res=m.elem_res if elemental else 0, elemental=elemental,
+                refract=refract, distance=distance,
                 execute=p.mod('execute'), target_low=m.hp * 100 <= m.max_hp * 30,
-                crit=p.mod('crit') + (p.mod('spell_crit') if spell else 0),
-                crit_mult=p.mod('crit_mult'))
+                crit=crit_chance, crit_mult=p.mod('crit_mult'), crit_res=m.crit_res)
             if m.dmg_reduce > 0:
                 dmg = max(1, int(dmg * (100 - min(75, m.dmg_reduce)) / 100))
             crit = crit or is_crit
@@ -434,7 +488,15 @@ class Game:
         pct = drain + p.mod('lifesteal_hit')
         if total > 0 and pct > 0 and p.hp < p.max_hp:
             healed = min(max(1, int(total * pct / 100)), p.max_hp - p.hp)
+            healed = combat.apply_heal_res(healed, m.heal_res)
             p.hp += healed
+        # 魔法反射: 目标的反射抗性有概率把部分法术伤害反弹给施法者
+        if (dmg_type == 'magic' and total > 0 and m.magic_reflect > 0 and m.hp > 0
+                and self.rng.randint(1, 100) <= min(80, m.magic_reflect)):
+            reflected = max(1, int(total * 0.3))
+            p.hp -= reflected
+            self.add_msg(f'{m.name} 的魔法反射将 {reflected} 点伤害反弹给你!', 'red')
+            self._handle_player_death('魔法反射')
         return total, crit, healed, dodged
 
     def _on_monster_killed(self, m):
@@ -464,8 +526,10 @@ class Game:
         lk = p.mod('lifesteal_kill')
         if lk > 0 and p.hp < p.max_hp:
             healed = min(max(1, int(p.max_hp * lk / 100)), p.max_hp - p.hp)
-            p.hp += healed
-            self.add_msg(f'嗜血回复了 {healed} 点生命。', 'bright_green')
+            healed = combat.apply_heal_res(healed, m.heal_res)
+            if healed > 0:
+                p.hp += healed
+                self.add_msg(f'嗜血回复了 {healed} 点生命。', 'bright_green')
         if m.is_boss:
             self.add_msg('你击败了魔王, 地牢重获和平!', 'bright_yellow')
             self.status = 'won'
@@ -555,16 +619,88 @@ class Game:
 
     def _apply_promotion(self, cid):
         p = self.player
+        first = not p.cls
         p.cls = cid
         cls = CLASSES[cid]
         self.add_msg(f'你转职成为了【{cls["name"]}】! {cls["desc"]}', cls['color'])
+        if first:
+            # 转职赠送视野: 所有职业 +50%, 法师 +100%
+            fov = PROMOTION_FOV_PCT.get(CLASS_LINEAGE.get(cid, 'generic'), 50)
+            p.mods['fov_pct'] = p.mods.get('fov_pct', 0) + fov
+            self.add_msg(f'转职使你的视野范围 +{fov}%!', 'bright_green')
         sid, heart = progression.grant_heart_skill(p, cid)
         if sid:
             self.add_msg(f'你自动领悟了职业技能【{heart["name"]}】Lv.1! (按 c 查看效果)', 'bright_magenta')
         self.overlay_queue.append({'type': OVERLAY_SKILL, 'cls': cid,
                                    'options': progression.roll_skill_options(p, cid, self.rng),
-                                   'rerolls': 0, 'note': ''})
+                                   'rerolls': 0, 'picks': SKILLS_PER_PROMOTION, 'note': ''})
         self._activate_next_overlay()
+
+    # ---------- 技能选择 / 替换 ----------
+
+    def _pick_skill(self, ov, sid):
+        """在转职技能选择面板中选定一个技能 (技能栏已满时进入替换面板)。"""
+        p = self.player
+        if sid not in p.skills and progression.skill_slots_used(p) >= MAX_SKILLS:
+            self._open_replace(sid, source='promotion', skill_ov=ov)
+            return
+        self._learn_skill(sid)
+        self._after_skill_pick(ov)
+
+    def _after_skill_pick(self, ov):
+        """学习/替换一个技能后: 消耗一次学习次数并刷新可选技能。"""
+        p = self.player
+        ov['picks'] = ov.get('picks', 1) - 1
+        if ov['picks'] <= 0:
+            self._close_overlay()
+            return
+        ov['options'] = progression.roll_skill_options(p, ov['cls'], self.rng)
+        ov['note'] = f'还可学习 {ov["picks"]} 个技能 (按数字键选择, q 跳过)。'
+
+    def _open_replace(self, sid, source, stock_item=None, skill_ov=None):
+        """技能栏已满时: 打开「替换技能」面板 (遗忘一个已有技能来学习新技能)。"""
+        self.overlay = {'type': OVERLAY_REPLACE, 'sid': sid, 'source': source,
+                        'stock': stock_item, 'skill_ov': skill_ov, 'note': ''}
+
+    def _handle_replace_key(self, k, raw_key, ov):
+        p = self.player
+        options = progression.replaceable_skills(p)
+        if k in ('q', '\r', '\n') or raw_key == 'ESC':
+            if ov['source'] == 'shop':
+                self.overlay = self.shop
+                if self.shop is not None:
+                    self.shop['note'] = '你放弃了学习新技能。'
+            else:
+                self.overlay = ov.get('skill_ov')
+                if self.overlay is not None:
+                    self.overlay['note'] = '已取消替换, 请重新选择技能。'
+            return
+        if k.isdigit():
+            idx = int(k) - 1
+            if not (0 <= idx < len(options)):
+                ov['note'] = '没有这个技能。'
+                return
+            if ov['source'] == 'shop' and p.gold < ov['stock']['price']:
+                ov['note'] = f'金币不足! 需要 {ov["stock"]["price"]} 金币。'
+                return
+            old_sid, new_sid = options[idx], ov['sid']
+            if ov['source'] == 'shop':
+                self._pay_shop_item(ov['stock'])
+            old_name = SKILLS[old_sid]['name']
+            progression.forget_skill(p, old_sid)
+            self.add_msg(f'你遗忘了技能【{old_name}】。', 'gray')
+            self._learn_skill(new_sid)
+            if ov['source'] == 'shop':
+                self.overlay = self.shop
+                if self.shop is not None:
+                    self.shop['note'] = f'学会了【{SKILLS[new_sid]["name"]}】并遗忘了【{old_name}】!'
+            else:
+                skill_ov = ov.get('skill_ov')
+                self.overlay = skill_ov
+                if skill_ov is not None:
+                    self._after_skill_pick(skill_ov)
+            return
+        ov['note'] = '按数字键选择要遗忘的技能, q 取消。'
 
     def _learn_skill(self, sid):
         result, sk = progression.learn_skill(self.player, sid)
@@ -613,18 +749,23 @@ class Game:
             if healed > 0:
                 p.hp += healed
                 self.add_msg(f'你回复了 {healed} 点生命。', 'bright_green')
+        dmg_type = sk.get('dmg_type', 'physical')
         for m in targets:
             self._record_bestiary(m)
+            skill_ranged = dmg_type == 'physical' and sk.get('kind') == 'nearest' and \
+                max(abs(m.x - p.x), abs(m.y - p.y)) > 1
             total, crit, healed, dodged = self._strike_monster(
                 m, mult=skill_sys.scale_mult(sk.get('mult', 1.0), lvl),
                 bonus=skill_sys.scale_int(sk.get('bonus', 0), lvl),
-                spell=sk.get('spell', False), hits=sk.get('hits', 1), drain=sk.get('drain', 0),
-                def_scale=sk.get('def_scale', 0))
+                dmg_type=dmg_type, elemental=bool(sk.get('element')),
+                hits=sk.get('hits', 1), drain=sk.get('drain', 0),
+                def_scale=sk.get('def_scale', 0), skill=True, ranged=skill_ranged)
             if dodged and total == 0:
                 self.add_msg(f'{m.name} 闪避了【{name}】!', 'gray')
             else:
                 mark = '暴击! ' if crit else ''
-                self.add_msg(f'{mark}{name} 对 {m.name} 造成 {total} 点伤害。', 'bright_yellow' if crit else 'bright_white')
+                self.add_msg(f'{mark}{name} 对 {m.name} 造成 {total} 点{DMG_LABELS.get(dmg_type, dmg_type)}伤害。',
+                             'bright_yellow' if crit else 'bright_white')
             if healed > 0:
                 self.add_msg(f'你吸取了 {healed} 点生命。', 'bright_green')
             if m.hp <= 0:
@@ -654,15 +795,24 @@ class Game:
         for d in p.debuffs:
             d['turns'] -= 1
         p.debuffs = [d for d in p.debuffs if d['turns'] > 0]
+        # 回蓝/回血: 小数累积 (装备回血回蓝已下调到原来的 0.2 倍)
         regen = p.mod('mp_regen')
-        if regen and p.mp < p.max_mp:
-            p.mp = min(p.max_mp, p.mp + regen)
+        if regen > 0 and p.mp < p.max_mp:
+            p.mp_regen_acc += regen
+            gain = int(p.mp_regen_acc)
+            if gain > 0:
+                p.mp_regen_acc -= gain
+                p.mp = min(p.max_mp, p.mp + gain)
         hp_regen = p.mod('hp_regen')
         hp_regen_pct = p.mod('hp_regen_pct')
-        if hp_regen_pct > 0 and p.hp < p.max_hp:
-            hp_regen += max(1, int(p.max_hp * hp_regen_pct / 100))
-        if hp_regen and p.hp < p.max_hp:
-            p.hp = min(p.max_hp, p.hp + hp_regen)
+        if hp_regen_pct > 0:
+            hp_regen += p.max_hp * hp_regen_pct / 100
+        if hp_regen > 0 and p.hp < p.max_hp:
+            p.hp_regen_acc += hp_regen
+            gain = int(p.hp_regen_acc)
+            if gain > 0:
+                p.hp_regen_acc -= gain
+                p.hp = min(p.max_hp, p.hp + gain)
 
     def _tick_player_dot(self):
         p = self.player
@@ -686,17 +836,18 @@ class Game:
             else:
                 ov['note'] = '按数字键选择职业!'
         elif ov['type'] == OVERLAY_SKILL:
-            if not ov['options']:
+            if ov.get('picks', 1) <= 0 or not ov['options']:
                 self._close_overlay()
                 return
             if k.isdigit() and 1 <= int(k) <= len(ov['options']):
-                sid = ov['options'][int(k) - 1]
-                self._learn_skill(sid)
-                self._close_overlay()
+                self._pick_skill(ov, ov['options'][int(k) - 1])
             elif k == 'r':
                 self._reroll_skill_options(ov)
+            elif k in ('q', '\r', '\n') or key == 'ESC':
+                ov['picks'] = 0
+                self._close_overlay()
             else:
-                ov['note'] = '按 1/2/3 选择技能, 按 r 重新随机。'
+                ov['note'] = f'按 1/2/3 选择技能 (还可学习 {ov["picks"]} 个), r 重新随机, q 跳过。'
         elif ov['type'] == OVERLAY_SHOP:
             self._handle_shop_key(k, key, ov)
         elif ov['type'] == OVERLAY_FORGE:
@@ -707,6 +858,8 @@ class Game:
             self._handle_bag_key(k, key, ov)
         elif ov['type'] == OVERLAY_SELL:
             self._handle_sell_key(k, key, ov)
+        elif ov['type'] == OVERLAY_REPLACE:
+            self._handle_replace_key(k, key, ov)
         elif ov['type'] in (OVERLAY_CHARACTER, OVERLAY_BESTIARY):
             # 页数由渲染时计算并写回 overlay (ov['pages'])
             pages = max(1, ov.get('pages', 1))
@@ -780,6 +933,9 @@ class Game:
                 ov['note'] = reason
             elif item['kind'] == 'equipment' and self.player.equipment.get(item['item']['slot']):
                 self._open_compare(item['item'], source='shop', stock_item=item)
+            elif (item['kind'] == 'skill' and item['sid'] not in self.player.skills
+                  and progression.skill_slots_used(self.player) >= MAX_SKILLS):
+                self._open_replace(item['sid'], source='shop', stock_item=item)
             else:
                 ov['note'] = shop_sys.buy(self.player, item)
         else:
@@ -1068,7 +1224,7 @@ class Game:
             if kind == 'drain':
                 m.cooldowns[ab['id']] = ab.get('cooldown', 4)
                 self._monster_attack(m, mult=ab.get('mult', 1.0), skill_name=ab['name'],
-                                     drain=(ab.get('stat', 'base_max_hp'), ab.get('pct', 4)))
+                                     drain=(ab.get('stat', 'strength'), ab.get('pct', 4)))
                 return
             if kind == 'weaken':
                 m.cooldowns[ab['id']] = ab.get('cooldown', 4)
@@ -1168,8 +1324,7 @@ class Game:
             stat, pct = drain
             loss = self._drain_stat(stat, pct)
             if loss > 0:
-                label = {'base_max_hp': '生命上限', 'base_max_mp': '法力上限',
-                         'base_atk': '攻击', 'base_df': '防御'}.get(stat, stat)
+                label = ATTR_LABELS.get(stat, stat)
                 self.add_msg(f'你的{label}被永久降低了 {loss} 点!', 'red')
         if mana_burn and p.mp > 0:
             burn = max(1, int(p.mp * mana_burn / 100))

@@ -7,8 +7,7 @@ from collections import deque
 
 from game.config import MAP_H, MAP_W, MAX_DEPTH, STAIRS, WALL
 from game.core.dungeon import generate_level, make_monster
-from game.data.monsters import (GRADES, GROWTH_ATK, GROWTH_HP, MONSTER_SKILLS,
-                                MONSTER_TEMPLATES, grade_chances)
+from game.data.monsters import (GRADES, MONSTER_SKILLS, MONSTER_TEMPLATES, grade_chances)
 
 
 def _reachable(grid, start):
@@ -57,17 +56,23 @@ class DungeonTest(unittest.TestCase):
             positions += [(it.x, it.y) for it in level.items]
             self.assertEqual(len(positions), len(set(positions)))
 
-    def test_exponential_growth(self):
+    def test_growth_grows_with_depth(self):
+        from game.data.monsters import depth_atk, depth_hp
         tpl = MONSTER_TEMPLATES[0]  # 老鼠, min_depth = 1
         rng = random.Random(1)
         m1 = make_monster(rng, tpl, 1, 0, 0)
         m2 = make_monster(rng, tpl, 2, 0, 0)
         m3 = make_monster(rng, tpl, 3, 0, 0)
         self.assertEqual(m1.hp, tpl[3])
-        self.assertEqual(m2.hp, int(tpl[3] * GROWTH_HP))
-        self.assertEqual(m3.hp, int(tpl[3] * GROWTH_HP ** 2))
-        self.assertAlmostEqual(m3.hp / m1.hp, GROWTH_HP ** 2, delta=0.2)
-        self.assertEqual(m3.atk, int(tpl[4] * GROWTH_ATK ** 2))
+        self.assertEqual(m2.hp, int(round(tpl[3] * depth_hp(2) / depth_hp(1))))
+        self.assertEqual(m3.hp, int(round(tpl[3] * depth_hp(3) / depth_hp(1))))
+        self.assertGreater(m3.hp, m1.hp)
+        self.assertEqual(m3.atk, int(round(tpl[4] * depth_atk(3) / depth_atk(1))))
+        # 曲线整体随层数严格增长, 且 30 层比 1 层强很多
+        self.assertEqual([depth_hp(d) for d in range(1, MAX_DEPTH + 1)],
+                         sorted(depth_hp(d) for d in range(1, MAX_DEPTH + 1)))
+        self.assertGreater(depth_hp(MAX_DEPTH) / depth_hp(1), 20)
+        self.assertGreater(depth_atk(MAX_DEPTH) / depth_atk(1), 15)
 
     def test_grades(self):
         tpl = MONSTER_TEMPLATES[2]
@@ -91,16 +96,20 @@ class DungeonTest(unittest.TestCase):
                 self.assertTrue(all(m.grade == 'normal' for m in level.monsters))
 
     def test_mid_boss_every_three_depths(self):
+        from game.data.monsters import MID_BOSSES
+        expected = {d for d in range(3, MAX_DEPTH, 3)}
+        self.assertEqual(set(MID_BOSSES), expected)
         for depth in range(1, MAX_DEPTH + 1):
             level = generate_level(random.Random(depth), depth)
             mids = [m for m in level.monsters if m.kind == 'midboss']
-            if depth in (3, 6, 9):
+            if depth in expected:
                 self.assertEqual(len(mids), 1, f'depth {depth}')
                 boss = mids[0]
                 self.assertEqual(boss.grade, 'lord')
                 self.assertFalse(boss.is_boss)
                 self.assertGreaterEqual(len(boss.abilities), 1)
                 self.assertGreater(boss.enrage_pct, 0)
+                self.assertTrue(boss.profile, f'depth {depth} 的 Boss 应有抗性档案')
             else:
                 self.assertEqual(len(mids), 0, f'depth {depth}')
 
@@ -168,11 +177,31 @@ class DungeonTest(unittest.TestCase):
 
     def test_grade_chances_scale_with_depth(self):
         elite3, head3 = grade_chances(3)
-        elite6, head6 = grade_chances(6)
-        self.assertGreater(elite6, elite3)
-        self.assertGreater(head6, head3)
-        self.assertLessEqual(elite6, 0.35)
-        self.assertLessEqual(head6, 0.12)
+        elite9, head9 = grade_chances(9)
+        elite30, head30 = grade_chances(30)
+        self.assertGreater(elite9, elite3)
+        self.assertGreater(head9, head3)
+        self.assertGreaterEqual(elite30, elite9)
+        self.assertLessEqual(elite30, 0.45)
+        self.assertLessEqual(head30, 0.18)
+
+    def test_lord_grade_only_in_deep_levels(self):
+        from game.data.monsters import LORD_GRADE_MIN_DEPTH
+        for seed in range(4):
+            for depth in (1, 5, LORD_GRADE_MIN_DEPTH - 1):
+                level = generate_level(random.Random(seed), depth)
+                self.assertFalse(any(m.grade == 'lord' for m in level.monsters
+                                     if m.kind == 'normal'), f'depth {depth}')
+
+    def test_thirty_depths_with_final_boss_at_bottom(self):
+        from game.config import MAX_DEPTH as MAX_D
+        self.assertEqual(MAX_D, 30)
+        for depth in range(1, MAX_D + 1):
+            level = generate_level(random.Random(depth), depth)
+            self.assertTrue(level.monsters, f'depth {depth} 应有怪物')
+        final = generate_level(random.Random(1), MAX_D)
+        self.assertTrue(final.is_final)
+        self.assertTrue(any(m.is_boss for m in final.monsters))
 
 
 if __name__ == '__main__':

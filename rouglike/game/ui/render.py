@@ -13,7 +13,7 @@ from ..config import (AUTHOR_SIGNATURE, BAG_CAPACITY, BESTIARY_PAGE_SIZE, HAZARD
 from ..data.classes import CLASSES
 from ..data.equipment import SETS, SLOT_LABELS, SLOTS
 from ..data.monsters import display_color
-from ..data.skills import SKILLS
+from ..data.skills import DMG_LABELS, SKILLS
 from ..systems import (equipment as equip_sys, leaderboard as board_sys, progression,
                        skills as skill_sys, shop as shop_sys)
 from .terminal import c, terminal_width
@@ -200,23 +200,48 @@ def _class_overlay_lines(ov):
 
 def _skill_overlay_lines(ov, gold):
     cls = CLASSES[ov['cls']]
+    picks = ov.get('picks', 1)
     content = [
-        c(f'* {cls["name"]}: 选择一项技能   (按数字键, 金币: {gold})', 'bright_yellow', bold=True),
+        c(f'* {cls["name"]}: 选择技能 (还可学 {picks} 个)   金币: {gold}', 'bright_yellow', bold=True),
         '',
     ]
     for i, sid in enumerate(ov['options'], 1):
         sk = SKILLS[sid]
+        label = skill_sys.skill_type_label(sk)
         if sk['type'] == 'active':
-            head, color = f'  {i}. [主动] {sk["name"]} (法力 {sk["cost"]})', 'bright_cyan'
+            head, color = f'  {i}. [主动·{label}] {sk["name"]} (法力 {sk["cost"]})', 'bright_cyan'
         else:
             head, color = f'  {i}. [被动] {sk["name"]}', 'bright_green'
         content.append(c(head, color, bold=True))
         content.extend(_panel_text(sk['desc'], 'white', width=MAP_W - 4, indent='      '))
     cost = progression.skill_reroll_cost(ov['rerolls'])
     content.append(c(f'  r. 花费 {cost} 金币重新随机 (已随机 {ov["rerolls"]} 次)', 'bright_white'))
+    content.append(c('  q. 跳过剩余技能选择', 'gray'))
     if ov.get('note'):
         content.extend(_panel_text(ov['note'], 'bright_red', width=MAP_W - 4, indent='  '))
     return _paged_panel(content, ov, footer_key='按 1/2/3 选择技能')
+
+
+def _replace_overlay_lines(ov, player):
+    """技能栏已满时的替换面板: 选择要遗忘的技能来学习新技能。"""
+    p = player
+    sid = ov['sid']
+    sk = SKILLS[sid]
+    content = [
+        c(f'* 替换技能: 学习【{sk["name"]}】[{skill_sys.skill_type_label(sk)}]', 'bright_yellow', bold=True),
+        c('  技能栏已满, 请选择要遗忘的技能 (数字键):', 'bright_white'),
+    ]
+    for i, osid in enumerate(progression.replaceable_skills(p), 1):
+        osk = SKILLS[osid]
+        lvl = progression.skill_level(p, osid)
+        top = progression.max_skill_level(osid)
+        cat = SKILL_CAT_LABELS.get(osk.get('cat', 'class'), '专属')
+        kind = '主动' if osk['type'] == 'active' else '被动'
+        content.append(c(f'  {i}. [{cat}·{kind}] {osk["name"]} Lv.{lvl}/{top}', 'bright_cyan'))
+    content.append(c('  q. 取消 (不替换)', 'gray'))
+    if ov.get('note'):
+        content.extend(_panel_text(ov['note'], 'bright_red', width=MAP_W - 4, indent='  '))
+    return _paged_panel(content, ov, footer_key='数字键遗忘并学习新技能 q 取消')
 
 
 def _shop_overlay_lines(ov, gold, depth):
@@ -341,14 +366,15 @@ def _pack_blocks(blocks, height):
 
 
 def _skill_block_lines(p, sid):
-    """角色面板中单个技能: 标题行 (等级/分类/法力) + 当前等级效果说明。"""
+    """角色面板中单个技能: 标题行 (等级/分类/类型/法力) + 当前等级效果说明。"""
     sk = SKILLS[sid]
     cat = sk.get('cat', 'class')
     cat_label = SKILL_CAT_LABELS.get(cat, '专属')
     lvl = progression.skill_level(p, sid)
     top = progression.max_skill_level(sid)
     if sk['type'] == 'active':
-        color, head = 'bright_cyan', f'  [主动] {sk["name"]} Lv.{lvl}/{top} (法力 {sk["cost"]})'
+        label = skill_sys.skill_type_label(sk)
+        color, head = 'bright_cyan', f'  [主动·{label}] {sk["name"]} Lv.{lvl}/{top} (法力 {sk["cost"]})'
     elif cat == 'heart':
         color, head = 'bright_magenta', f'  [{cat_label}] {sk["name"]} Lv.{lvl}/{top}'
     else:
@@ -363,12 +389,16 @@ def _skill_block_lines(p, sid):
 def _character_attributes_lines(game):
     p = game.player
     cls_name = CLASSES[p.cls]['name'] if p.cls else '流浪者'
+    basic = DMG_LABELS.get(p.basic_dmg_type, p.basic_dmg_type)
     return [
         c(f'* 人物属性  Lv.{p.lvl} {cls_name}   (a/d 翻页 c/q 返回)', 'bright_yellow', bold=True),
-        '  ' + _bar_line(p, width=14),
-        c(f'  攻 {p.atk}  防 {p.df}  暴击 {p.mod("crit")}%  暴伤 +{p.mod("crit_mult")}%', 'bright_white'),
-        c(f'  闪避 {p.mod("dodge")}%  减伤 {p.mod("dmg_reduce")}%  法伤 {p.mod("spell_pct")}%  '
-          f'法暴 {p.mod("spell_crit")}%', 'bright_white'),
+        '  ' + _bar_line(p, width=12),
+        c(f'  力量 {p.attr("strength")}  敏捷 {p.attr("dexterity")}  智力 {p.attr("intellect")}', 'bright_white'),
+        c(f'  攻击 {p.atk}  法伤 {p.magic}  防御 {p.df}  普攻 {basic}·{p.attack_range}格', 'bright_white'),
+        c(f'  暴击 {p.crit_chance}%  暴伤 +{p.mod("crit_mult")}%  闪避 {p.dodge_chance}%  '
+          f'减伤 {p.mod("dmg_reduce")}%', 'bright_white'),
+        c(f'  法术伤害 +{p.mod("spell_pct")}%  法术暴击 {p.mod("spell_crit")}%  '
+          f'技能暴击 {p.mod("skill_crit")}%', 'bright_white'),
         c(f'  经验 {p.exp}/{p.exp_next}  击杀 {p.kills}  金币 {p.gold}', 'bright_white'),
         c(f'  背包 {p.bag_slots_used()}/{BAG_CAPACITY}: 治疗药水 {p.potions}/{POTION_STACK}  '
           f'法力药水 {p.mana_potions}/{POTION_STACK}', 'bright_white'),
@@ -481,6 +511,8 @@ def _build_overlay_lines(game):
         return _class_overlay_lines(ov)
     if ov['type'] == 'skill':
         return _skill_overlay_lines(ov, game.player.gold)
+    if ov['type'] == 'replace':
+        return _replace_overlay_lines(ov, game.player)
     if ov['type'] == 'forge':
         return _forge_overlay_lines(ov, game.player.gold, game.depth)
     if ov['type'] == 'character':
@@ -506,12 +538,11 @@ def _status_lines(game):
         _bar_line(p, width=8, gap=' '),
     ])
     line2 = '  '.join([
+        c(f'力 {p.attr("strength")} 敏 {p.attr("dexterity")} 智 {p.attr("intellect")}', 'bright_white'),
         c(f'攻 {p.atk}', 'bright_white'),
+        c(f'法伤 {p.magic}', 'bright_white'),
         c(f'防 {p.df}', 'bright_white'),
-        c(f'经验 {p.exp}/{p.exp_next}', 'bright_magenta'),
         c(f'金币 {p.gold}', 'yellow'),
-        c(f'药水 {p.potions}/{POTION_STACK}', 'bright_green' if p.potions > 0 else 'gray'),
-        c(f'蓝药 {p.mana_potions}/{POTION_STACK}', 'bright_blue' if p.mana_potions > 0 else 'gray'),
     ])
     return line1, line2, cls_name
 
@@ -652,12 +683,14 @@ def _sidebar_status_lines(game, inner):
     lines = [
         c(f'深度 {game.depth}/{MAX_DEPTH}', 'cyan', bold=True) + c(f'  Lv.{p.lvl}  ', 'bright_yellow', bold=True)
         + c(cls_name, cls_color, bold=True),
+        c(f'力 {p.attr("strength")}  敏 {p.attr("dexterity")}  智 {p.attr("intellect")}', 'bright_white'),
         _sidebar_bar('HP', p.hp, p.max_hp, _hp_color(p)),
         _sidebar_bar('MP', p.mp, p.max_mp, _mp_color(p)),
     ]
-    items = [f'攻 {p.atk}', f'防 {p.df}', f'暴击 {p.mod("crit")}%', f'暴伤 +{p.mod("crit_mult")}%',
-             f'闪避 {p.mod("dodge")}%', f'减伤 {p.mod("dmg_reduce")}%', f'法伤 {p.mod("spell_pct")}%',
-             f'法暴 {p.mod("spell_crit")}%', f'经验 {p.exp}/{p.exp_next}', f'金币 {p.gold}',
+    items = [f'攻 {p.atk}', f'法伤 {p.magic}', f'防 {p.df}', f'暴击 {p.crit_chance}%',
+             f'暴伤 +{p.mod("crit_mult")}%', f'闪避 {p.dodge_chance}%', f'减伤 {p.mod("dmg_reduce")}%',
+             f'法暴 {p.mod("spell_crit")}%', f'技暴 {p.mod("skill_crit")}%',
+             f'经验 {p.exp}/{p.exp_next}', f'金币 {p.gold}',
              f'药水 {p.potions}/{POTION_STACK}', f'蓝药 {p.mana_potions}/{POTION_STACK}',
              f'背包 {p.bag_slots_used()}/{BAG_CAPACITY}']
     for line in _wrap_items('', items, inner, sep='  '):
@@ -731,7 +764,7 @@ def render_screen(game, end=None, prompt=None, entry=None, leaderboard=None):
 
     out.extend(_monster_hp_lines(game))
     out.extend(_skill_lines(game))
-    out.append(' ' + c('WASD 移动 1-5 技能 p/m 药水 > 下楼 & 商人 c 属性 b 图鉴 i 背包 Ctrl+Q 退出',
+    out.append(' ' + c('WASD 移动 ~远程 1-5技能 p/m 药水 >下楼 &商人 c属性 b图鉴 i背包 Ctrl+Q退出',
                        'gray'))
 
     if end == 'won':
@@ -772,20 +805,25 @@ def render_title():
         '  ' + c('肉鸽地牢 (Roguelike)', 'bright_yellow', bold=True),
         '  ' + c('=' * 40, 'gray'),
         '',
-        '  目标: 深入 10 层地牢, 击败第 10 层的魔王!',
+        '  目标: 深入 30 层地牢, 击败第 30 层的魔王!',
         '',
-        '  移动: WASD / 方向键 / hjkl   (朝怪物移动 = 攻击)',
+        '  移动: WASD / 方向键 / hjkl   (朝怪物移动 = 近战攻击)',
+        '  远程普攻: ~ 键 (游侠 4 格 / 法师 3 格施法; 战士只能近战)',
         '  技能: 1-5                   药水: p 治疗药水 / m 法力药水',
         '  商店: 撞向地牢商人 (&)       下楼: > 或 Enter',
         '  属性: c   怪物图鉴: b   背包: i   退出: Ctrl+Q',
         '',
+        '  属性: 力量/敏捷/智力 (升级随机提升, 药剂与装备可加成), 各职业换算比例不同',
+        '        生命与力量强相关, 法力/法伤与智力强相关, 防御/闪避/暴击与敏捷强相关',
+        '  伤害: 物理 / 法术 / 真实 三种类型; 怪物有物理抗性、魔免、元素抗性、折射、反射等',
         '  装备: 6 个部位各 1 件; 等阶决定词缀条数, 品质决定数值; 史诗+可铸造升级',
         '        换装前会与当前装备对比; 不换的装备进背包, 多余的丢弃或在商店出售(半价)',
         '        套装(炎龙/磐石/疾风/奥术/夜影): 集齐 2/4/5 件触发额外属性与特殊效果',
-        '  升级: 5/10/15 级转职; 技能分 通用/专属/隐藏/种族, 可升级强化',
-        '  职业: 5 级转职自动获得本命被动(战士/游侠/法师), 每 5 级自动升 1 级',
+        '  升级: 5/10/15 级转职 (每次可选 2 个技能, 技能栏满可替换); 技能最高 10 级',
+        '  职业: 5 级转职自动获得本命被动(战士/游侠/法师)并赠送视野(法师 +100%)',
         '  背包: 10 格 (每种药水占 1 格, 每格最多 10 个, 每件装备占 1 格)',
         '  怪物: 高层怪物射程/视野更强, 会削弱/永久吸取属性/多条命/亡语/酸液地形',
+        '        每 3 层有道中 Boss, Boss 有各自抗性(克制近战/法术/远程), 30 层为魔王',
         '  存档: 每次进入新的一层 / 退出时自动存档, 下次启动可选择继续',
         '',
         '  图例: @ 你  & 商人  > 楼梯(探索后常亮)  ~ 酸液   r/b/g/x/s/o/G/w/T/d 怪物',

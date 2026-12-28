@@ -15,7 +15,7 @@ from .config import LOG_LINES
 from .core.entities import Item, Monster, Player
 from .data.skills import new_mods
 
-SAVE_VERSION = 1
+SAVE_VERSION = 2   # 2: 属性系统 (力量/敏捷/智力) 与 30 层地牢; 旧存档不再兼容
 ENV_PATH = 'ROUGLIKE_SAVE'
 
 
