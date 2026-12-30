@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """等级成长、转职、技能学习与升级规则。"""
 
-from ..config import (HEART_LEVEL_STEP, MAX_SKILL_LEVELS, PROMOTION_LEVELS, SKILL_REROLL_BASE)
+from ..config import (FUSED_BASE_CAP, HEART_LEVEL_STEP, MAX_SKILL_LEVELS, MAX_SKILLS,
+                      PROMOTION_LEVELS, SKILL_OPTION_COUNT, SKILL_REROLL_BASE)
 from ..data.attributes import (ATTR_IDS, ATTR_LABELS, KEY_LEVEL_ATTR_GAIN, NORMAL_LEVEL_ATTR_MAX,
-                               NORMAL_LEVEL_ATTR_MIN, NORMAL_LEVEL_ATTR_PICKS)
+                               NORMAL_LEVEL_ATTR_MIN, NORMAL_LEVEL_ATTR_PICKS, OTHER_ATTR_WEIGHT,
+                               PRIMARY_ATTR, PRIMARY_ATTR_MAX_BONUS, PRIMARY_ATTR_WEIGHT)
 from ..data.classes import BASE_CLASSES, CLASS_LINEAGE, CLASSES
 from ..data.skills import HEART_BY_LINEAGE, SKILLS
 from .skills import passive_mods
@@ -13,10 +15,10 @@ KEY_LEVEL_GAINS = dict(KEY_LEVEL_ATTR_GAIN)
 
 
 def promotion_options(player, lvl):
-    """该等级可选择的转职列表 (5 级三选一, 10/15 级按当前职业分支)。"""
-    if lvl == 5:
+    """该等级可选择的转职列表 (5 级三选一, 之后的转职等级按当前职业分支)。"""
+    if lvl == PROMOTION_LEVELS[0]:
         return list(BASE_CLASSES)
-    if lvl in (10, 15) and player.cls:
+    if lvl in PROMOTION_LEVELS[1:] and player.cls:
         return list(CLASSES[player.cls].get('next', []))
     return []
 
@@ -34,11 +36,26 @@ def apply_key_level_up(player):
 
 
 def apply_normal_level_up(player, rng):
-    """普通升级: 随机提升 2 项属性 (力量/敏捷/智力) 并小回复, 返回提升描述文本。"""
-    picked = rng.sample(ATTR_IDS, NORMAL_LEVEL_ATTR_PICKS)
+    """普通升级: 随机提升 2 项属性 (力量/敏捷/智力) 并小回复, 返回提升描述文本。
+
+    转职后, 属性点的随机概率更偏向该职业系别的主属性 (战士=力量, 游侠=敏捷, 法师=智力)。
+    """
+    primary = PRIMARY_ATTR.get(player.lineage()) if player.cls else None
+    if primary:
+        pool = list(ATTR_IDS)
+        picked = []
+        for _ in range(min(NORMAL_LEVEL_ATTR_PICKS, len(pool))):
+            weights = [PRIMARY_ATTR_WEIGHT if a == primary else OTHER_ATTR_WEIGHT for a in pool]
+            stat = rng.choices(pool, weights=weights)[0]
+            pool.remove(stat)
+            picked.append(stat)
+    else:
+        picked = rng.sample(ATTR_IDS, NORMAL_LEVEL_ATTR_PICKS)
     parts = []
     for stat in picked:
         v = rng.randint(NORMAL_LEVEL_ATTR_MIN, NORMAL_LEVEL_ATTR_MAX)
+        if primary and stat == primary:
+            v += rng.randint(0, PRIMARY_ATTR_MAX_BONUS)
         setattr(player, stat, getattr(player, stat) + v)
         parts.append(f'{ATTR_LABELS[stat]} +{v}')
     heal = min(max(1, player.max_hp // 4), player.max_hp - player.hp)
@@ -64,8 +81,13 @@ def skill_level(player, sid):
 
 
 def skill_slots_used(player):
-    """已占用的技能栏位数 (职业本命被动不占技能栏)。"""
-    return sum(1 for sid in player.skills if SKILLS[sid].get('cat') != 'heart')
+    """已占用的技能栏位数 (职业本命被动与三转自动获得的满层职业技能不占技能栏)。"""
+    return sum(1 for sid in player.skills if SKILLS[sid].get('cat') not in ('heart', 'capstone'))
+
+
+def skill_cap(player):
+    """技能栏上限 = MAX_SKILLS + 技能上限加成 (奥术师的「奥术扩容」等)。"""
+    return MAX_SKILLS + max(0, int(player.mod('skill_slots')))
 
 
 def heart_skill_for_class(class_id):
@@ -90,6 +112,20 @@ def grant_heart_skill(player, class_id):
     return sid, SKILLS[sid]
 
 
+def capstone_skill_for_class(class_id):
+    """三转职业自动获得的满层职业技能 id (非三阶职业返回 None)。"""
+    return CLASSES.get(class_id, {}).get('grant')
+
+
+def grant_capstone_skill(player, class_id):
+    """三转后自动获得满层职业技能 (不占技能栏, 不可遗忘); 返回 (sid, 技能) 或 (None, None)。"""
+    sid = capstone_skill_for_class(class_id)
+    if not sid or sid in player.skills:
+        return None, None
+    learn_skill(player, sid)
+    return sid, SKILLS[sid]
+
+
 def upgrade_heart_skill(player):
     """每 HEART_LEVEL_STEP 级自动升 1 级本命被动; 返回 (技能, 新等级) 或 None。"""
     sid = heart_skill(player)
@@ -106,19 +142,25 @@ def is_heart_level(lvl):
     return lvl > PROMOTION_LEVELS[0] and lvl % HEART_LEVEL_STEP == 0
 
 
-def max_skill_level(sid):
+def max_skill_level(sid, player=None):
+    """技能等级上限。融合技能的上限 = FUSED_BASE_CAP + 技能融合等级。"""
     cat = SKILLS[sid].get('cat', 'class')
+    if cat == 'fused':
+        fusion_lvl = 1
+        if player is not None and 'skill_fusion' in player.skills:
+            fusion_lvl = skill_level(player, 'skill_fusion')
+        return FUSED_BASE_CAP + max(1, fusion_lvl)
     return MAX_SKILL_LEVELS.get(cat, 5)
 
 
 def roll_skill_options(player, class_id, rng):
-    """为指定职业随机抽取 3 个未拥有的技能选项 (专属技能优先, 不足时用通用技能补齐)。"""
+    """为指定职业随机抽取 SKILL_OPTION_COUNT (5) 个未拥有的技能选项 (专属技能优先, 不足时用通用技能补齐)。"""
     pool = [sid for sid in CLASSES[class_id]['skills'] if sid not in player.skills]
-    if len(pool) < 3:
+    if len(pool) < SKILL_OPTION_COUNT:
         extra = [sid for sid in SKILLS if sid not in player.skills and sid not in pool
                  and SKILLS[sid].get('cat') == 'generic']
         pool += extra
-    return rng.sample(pool, min(3, len(pool)))
+    return rng.sample(pool, min(SKILL_OPTION_COUNT, len(pool)))
 
 
 def _apply_passive_delta(player, sid, old_level, new_level):
@@ -149,7 +191,7 @@ def upgrade_skill(player, sid):
     """技能等级 +1 (不超过该分类上限)。返回 ('upgraded' | 'maxed', skill)。"""
     sk = SKILLS[sid]
     lvl = skill_level(player, sid)
-    if lvl >= max_skill_level(sid):
+    if lvl >= max_skill_level(sid, player):
         return 'maxed', sk
     player.skill_levels[sid] = lvl + 1
     if sk['type'] == 'passive':
@@ -158,11 +200,11 @@ def upgrade_skill(player, sid):
 
 
 def forget_skill(player, sid):
-    """遗忘 (替换) 一个技能: 移除技能并回退其被动加成; 职业本命被动不可遗忘。"""
+    """遗忘 (替换) 一个技能: 移除技能并回退其被动加成; 职业本命被动与满层职业技能不可遗忘。"""
     if sid not in player.skills:
         return False
     sk = SKILLS[sid]
-    if sk.get('cat') == 'heart':
+    if sk.get('cat') in ('heart', 'capstone'):
         return False
     lvl = skill_level(player, sid)
     if sk['type'] == 'passive':
@@ -173,8 +215,8 @@ def forget_skill(player, sid):
 
 
 def replaceable_skills(player):
-    """可被替换 (遗忘) 的技能列表 (不含职业本命被动)。"""
-    return [sid for sid in player.skills if SKILLS[sid].get('cat') != 'heart']
+    """可被替换 (遗忘) 的技能列表 (不含职业本命被动与满层职业技能)。"""
+    return [sid for sid in player.skills if SKILLS[sid].get('cat') not in ('heart', 'capstone')]
 
 
 def skill_reroll_cost(rerolls):

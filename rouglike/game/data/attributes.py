@@ -7,6 +7,7 @@
     - 战士攻击与力量强相关; 游侠攻击与敏捷强相关; 法师攻击与力量、敏捷相关
     - 法伤 (法术强度) 与智力强相关
     - 暴击率主看敏捷 (法师也可由智力获得), 闪避主看敏捷
+    - 命中率由主属性提供 (战士看力量, 游侠看敏捷, 法师看智力), 用于对抗怪物的闪避
 """
 
 ATTRS = [
@@ -26,6 +27,7 @@ DERIVED = [
     ('df', '防御'),
     ('crit', '暴击'),
     ('dodge', '闪避'),
+    ('hit', '命中'),
 ]
 DERIVED_LABELS = dict(DERIVED)
 
@@ -38,35 +40,39 @@ ATTR_COEF = {
         'atk':   {'strength': 1.2, 'dexterity': 1.0, 'intellect': 0.2},
         'magic': {'strength': 0.2, 'dexterity': 0.3, 'intellect': 1.2},
         'df':    {'strength': 0.3, 'dexterity': 0.5, 'intellect': 0.1},
-        'crit':  {'strength': 0.0, 'dexterity': 0.4, 'intellect': 0.2},
+        'crit':  {'strength': 0.0, 'dexterity': 0.3, 'intellect': 0.1},
         'dodge': {'strength': 0.0, 'dexterity': 0.5, 'intellect': 0.0},
+        'hit':   {'strength': 0.15, 'dexterity': 0.35, 'intellect': 0.15},
     },
     'warrior': {
-        'hp':    {'strength': 10, 'dexterity': 1, 'intellect': 1},
+        'hp':    {'strength': 11, 'dexterity': 1, 'intellect': 1},
         'mp':    {'strength': 1, 'dexterity': 1, 'intellect': 4},
-        'atk':   {'strength': 1.85, 'dexterity': 0.3, 'intellect': 0.0},
+        'atk':   {'strength': 2.5, 'dexterity': 0.3, 'intellect': 0.0},
         'magic': {'strength': 0.1, 'dexterity': 0.1, 'intellect': 1.0},
         'df':    {'strength': 0.7, 'dexterity': 0.8, 'intellect': 0.1},
-        'crit':  {'strength': 0.1, 'dexterity': 0.4, 'intellect': 0.0},
+        'crit':  {'strength': 0.05, 'dexterity': 0.35, 'intellect': 0.0},
         'dodge': {'strength': 0.0, 'dexterity': 0.4, 'intellect': 0.0},
+        'hit':   {'strength': 0.5, 'dexterity': 0.15, 'intellect': 0.0},
     },
     'ranger': {
-        'hp':    {'strength': 7, 'dexterity': 2, 'intellect': 1},
+        'hp':    {'strength': 8, 'dexterity': 2, 'intellect': 1},
         'mp':    {'strength': 1, 'dexterity': 2, 'intellect': 6},
-        'atk':   {'strength': 0.4, 'dexterity': 1.35, 'intellect': 0.0},
+        'atk':   {'strength': 0.4, 'dexterity': 2.0, 'intellect': 0.0},
         'magic': {'strength': 0.1, 'dexterity': 0.3, 'intellect': 1.1},
         'df':    {'strength': 0.2, 'dexterity': 1.1, 'intellect': 0.1},
-        'crit':  {'strength': 0.0, 'dexterity': 0.6, 'intellect': 0.1},
+        'crit':  {'strength': 0.0, 'dexterity': 0.45, 'intellect': 0.05},
         'dodge': {'strength': 0.0, 'dexterity': 0.6, 'intellect': 0.0},
+        'hit':   {'strength': 0.1, 'dexterity': 0.55, 'intellect': 0.05},
     },
     'mage': {
-        'hp':    {'strength': 6, 'dexterity': 1, 'intellect': 3},
+        'hp':    {'strength': 6, 'dexterity': 1, 'intellect': 2.2},
         'mp':    {'strength': 1, 'dexterity': 1, 'intellect': 8},
         'atk':   {'strength': 0.6, 'dexterity': 0.6, 'intellect': 0.2},
-        'magic': {'strength': 0.1, 'dexterity': 0.1, 'intellect': 2.4},
+        'magic': {'strength': 0.1, 'dexterity': 0.1, 'intellect': 2.05},
         'df':    {'strength': 0.2, 'dexterity': 0.7, 'intellect': 0.4},
-        'crit':  {'strength': 0.0, 'dexterity': 0.4, 'intellect': 0.5},
+        'crit':  {'strength': 0.0, 'dexterity': 0.2, 'intellect': 0.25},
         'dodge': {'strength': 0.0, 'dexterity': 0.6, 'intellect': 0.1},
+        'hit':   {'strength': 0.0, 'dexterity': 0.15, 'intellect': 0.5},
     },
 }
 
@@ -74,6 +80,11 @@ ATTR_COEF = {
 NORMAL_LEVEL_ATTR_PICKS = 2
 NORMAL_LEVEL_ATTR_MIN = 1
 NORMAL_LEVEL_ATTR_MAX = 2
+# 转职后普通升级的属性点随机概率更偏向主属性 (按基础系别)
+PRIMARY_ATTR = {'warrior': 'strength', 'ranger': 'dexterity', 'mage': 'intellect'}
+PRIMARY_ATTR_WEIGHT = 5     # 主属性被抽中的权重
+OTHER_ATTR_WEIGHT = 2       # 其他属性权重 (未转职时三者等权)
+PRIMARY_ATTR_MAX_BONUS = 1  # 主属性加成额外 +0~1 点
 # 关键等级 (转职): 全属性提升并回满状态
 KEY_LEVEL_ATTR_GAIN = {'strength': 2, 'dexterity': 2, 'intellect': 2}
 # 初始属性

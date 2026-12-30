@@ -11,11 +11,11 @@ import os
 import random
 from collections import deque
 
-from .config import LOG_LINES
+from .config import HAZARD, HAZARD_TURNS, LOG_LINES, floor_move_limit
 from .core.entities import Item, Monster, Player
-from .data.skills import new_mods
+from .data.skills import ensure_fused_skill, new_mods
 
-SAVE_VERSION = 2   # 2: 属性系统 (力量/敏捷/智力) 与 30 层地牢; 旧存档不再兼容
+SAVE_VERSION = 5   # 5: 二级/三级职业特色技能、技能质变、三转满层职业技能(复活/技能融合/猎杀); 旧存档不再兼容
 ENV_PATH = 'ROUGLIKE_SAVE'
 
 
@@ -60,6 +60,10 @@ def save_game(game, path=None):
         'explored': [list(pos) for pos in sorted(game.explored)],
         'merchant': list(game.merchant) if game.merchant else None,
         'merchant_seen': bool(game.merchant_seen),
+        'floor_turns': int(getattr(game, 'floor_turns', 0)),
+        'floor_limit': int(getattr(game, 'floor_limit', 0)),
+        'cleared_announced': bool(getattr(game, 'cleared_announced', False)),
+        'hazards': [[x, y, turns] for (x, y), turns in sorted(getattr(game, 'hazards', {}).items())],
         'shop': game.shop,
         'messages': [list(m) for m in game.messages],
         'player': dataclasses.asdict(game.player),
@@ -107,6 +111,12 @@ def _build_player(raw):
             setattr(p, key, raw[key])
     for key, default in new_mods().items():
         p.mods.setdefault(key, default)
+    # 融合技能是运行时动态注册的: 读档时按 id 重建技能定义
+    for sid in list(p.skills):
+        if sid.startswith('fused_'):
+            ensure_fused_skill(sid)
+    from .systems import capstone
+    capstone.refresh_hunt_mods(p)
     return p
 
 
@@ -126,11 +136,24 @@ def _build_game(data):
     merchant = data.get('merchant')
     game.merchant = tuple(merchant) if merchant else None
     game.merchant_seen = bool(data.get('merchant_seen'))
+    game.floor_turns = int(data.get('floor_turns', 0))
+    game.floor_limit = int(data.get('floor_limit') or floor_move_limit(game.depth))
+    game.cleared_announced = bool(data.get('cleared_announced', False))
+    raw_hazards = data.get('hazards')
+    if raw_hazards is not None:
+        game.hazards = {(int(x), int(y)): int(turns) for x, y, turns in raw_hazards
+                        if int(turns) > 0}
+    else:
+        # 旧存档没有地形倒计时: 地图上的酸液按完整时长重新计时
+        game.hazards = {(x, y): HAZARD_TURNS
+                        for y, row in enumerate(game.grid)
+                        for x, tile in enumerate(row) if tile == HAZARD}
     game.shop = data.get('shop')
     game.monsters = [_construct(Monster, m) for m in data.get('monsters', [])]
     game.items = [Item(int(it['x']), int(it['y']), it['kind'], int(it.get('value', 0)),
                        payload=it.get('payload')) for it in data.get('items', [])]
     game.overlay = None
     game.overlay_queue = deque()
+    game.death_cause = ''
     game.update_fov()
     return game

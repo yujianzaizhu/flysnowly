@@ -16,13 +16,19 @@ from collections import Counter, deque
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from game import Game  # noqa: E402
-from game.config import MAP_H, MAP_W, MAX_DEPTH, MAX_SKILLS, STAIRS, WALL  # noqa: E402
+from game.config import MAP_H, MAP_W, MAX_DEPTH, STAIRS, WALL  # noqa: E402
 from game.data.classes import CLASS_LINEAGE, CLASSES  # noqa: E402
+from game.data.shop import BUFF_POTION_KEYS  # noqa: E402
 from game.data.skills import SKILLS  # noqa: E402
-from game.systems import equipment as equip_sys, progression, shop as shop_sys  # noqa: E402
+from game.systems import capstone, equipment as equip_sys, progression, shop as shop_sys  # noqa: E402
+from game.systems import skills as skill_sys  # noqa: E402
 
 DIR_FROM_TO = {(0, -1): 'w', (0, 1): 's', (-1, 0): 'a', (1, 0): 'd'}
 QUIT = '\x11'   # Ctrl+Q: 退出游戏 (q 现在只用于关闭面板)
+USE_BUFF_POTIONS = True     # 交战中喝增益药剂
+SHOP_FIRST = True           # 有闲钱时先逛商店再清怪
+SHOP_REFRESH = True         # 商店里没有想买的时花金币刷新
+POTION_HP_PCT = 55          # 生命低于该百分比时喝治疗药水
 
 
 def bfs_step(game, targets):
@@ -59,24 +65,50 @@ def bfs_step(game, targets):
 def skill_usable(game, sid, adj):
     p = game.player
     sk = SKILLS[sid]
-    if p.mp < sk['cost']:
+    if sk['type'] != 'active':
         return False
-    kind = sk['kind']
+    lvl = progression.skill_level(p, sid)
+    eff = skill_sys.effective_skill(sid, lvl)
+    if p.mp < eff.get('cost', 0):
+        return False
+    hp_cost = eff.get('hp_cost', 0)
+    if hp_cost and p.hp - max(1, int(p.max_hp * hp_cost / 100)) <= 1:
+        return False
+    kind = eff.get('kind')
+    if kind == 'empower':
+        st = capstone.state(p, sid)
+        return bool(adj) and st.get('divinity', 0) > 0 and not st.get('empowered')
     if kind == 'strike':
         return bool(adj)
     if kind == 'nearest':
-        return game._nearest_visible(sk.get('range', 6) + p.mod('skill_range')) is not None
+        return game._nearest_visible(eff.get('range', 6) + p.mod('skill_range')) is not None
     if kind == 'nova':
-        near = [m for m in game.monsters if max(abs(m.x - p.x), abs(m.y - p.y)) <= sk.get('radius', 1)]
+        radius = eff.get('radius', 1)
+        near = [m for m in game.monsters if max(abs(m.x - p.x), abs(m.y - p.y)) <= radius]
         return bool(near)
     if kind in ('volley', 'multi'):
         return any((m.x, m.y) in game.visible for m in game.monsters)
     if kind == 'buff':
         near = any(max(abs(m.x - p.x), abs(m.y - p.y)) <= 6 for m in game.monsters)
-        active = any(b['key'] == sk['buffs'][0][0] for b in p.buffs)
-        return near and not active
+        if eff.get('consume_elements'):
+            return near and bool(p.elementals)
+        if eff.get('hp_cost') and p.hp * 100 <= p.max_hp * 55:
+            return False          # 血祭类增益: 残血时不烧血
+        keys = [b[0] for b in eff.get('buffs', ())]
+        active_now = any(b['key'] in keys for b in p.buffs)
+        return near and not active_now
     if kind == 'heal':
         return p.hp * 100 <= p.max_hp * 65 and p.hp < p.max_hp
+    if kind == 'stealth':
+        near = any(max(abs(m.x - p.x), abs(m.y - p.y)) <= 5 for m in game.monsters)
+        return near and p.mod('stealth') <= 0
+    if kind == 'summon':
+        near = any((m.x, m.y) in game.visible for m in game.monsters)
+        return near and len(p.elementals) < 3
+    if kind == 'purify':
+        if p.debuffs or p.dot_turns > 0 or getattr(game, 'hazards', None):
+            return True
+        return any(m.atk_buff_pct or m.enraged for m in game.monsters)
     return False
 
 
@@ -84,10 +116,16 @@ def bot_action(game, shop_done):
     p = game.player
     adj = [m for m in game.monsters if max(abs(m.x - p.x), abs(m.y - p.y)) == 1]
     orth = [m for m in adj if abs(m.x - p.x) + abs(m.y - p.y) == 1]
-    if p.hp * 100 <= p.max_hp * 55 and p.potions > 0 and p.hp < p.max_hp:
+    if p.hp * 100 <= p.max_hp * POTION_HP_PCT and p.potions > 0 and p.hp < p.max_hp:
         return 'p'
     if p.mp * 100 <= p.max_mp * 25 and p.mana_potions > 0 and p.mp < p.max_mp:
         return 'm'
+    # 战斗前/交战中喝增益药剂 (无状态时最多喝一瓶, 持续多回合)
+    in_combat = bool(adj) or (p.attack_range > 1 and game._nearest_visible(p.attack_range) is not None)
+    if USE_BUFF_POTIONS and in_combat and p.hp * 100 <= p.max_hp * 85 and not p.buffs:
+        for cid in ('potion_guard', 'potion_dodge', 'potion_atk', 'potion_crit'):
+            if p.bag_count(cid) > 0:
+                return BUFF_POTION_KEYS[cid]
     actives = p.active_skills()
     if adj:
         for sid in actives:
@@ -117,13 +155,18 @@ def bot_action(game, shop_done):
         if skill_usable(game, sid, adj):
             return str(actives.index(sid) + 1)
 
+    # 有闲钱时先逛商店 (补药/换装备/买药剂), 再回地图清怪
+    if SHOP_FIRST and game.merchant and game.depth not in shop_done and p.gold >= 60:
+        step = bfs_step(game, {game.merchant})
+        if step:
+            return DIR_FROM_TO[step]
+
     if game.monsters:
         step = bfs_step(game, {(m.x, m.y) for m in game.monsters})
         if step:
             return DIR_FROM_TO[step]
 
-    # 清空怪物后: 先逛商店, 再下楼
-    if game.merchant and game.depth not in shop_done and p.gold >= 30:
+    if game.merchant and game.depth not in shop_done:
         step = bfs_step(game, {game.merchant})
         if step:
             return DIR_FROM_TO[step]
@@ -137,54 +180,92 @@ def bot_action(game, shop_done):
     return DIR_FROM_TO[step]
 
 
+def slot_key(idx):
+    """列表序号 -> 按键 ('1'..'9', 第 10 项为 '0')。"""
+    return '0' if idx == 10 else str(idx)
+
+
 def shop_buy_digit(game, ov):
-    """选择下一件要购买的商品; 没有想买的返回 None。"""
+    """选择下一件要购买的商品 (优先装备/技能, 其次药剂, 最后药水); 没有想买的返回 None。"""
     p = game.player
     owned = equip_sys.owned_names(p)
+    cands = []
     for idx, item in enumerate(ov['stock'], 1):
         if item.get('sold') or p.gold < item['price']:
+            continue
+        if shop_sys.purchase_block_reason(p, item) is not None:
             continue
         kind = item['kind']
         if kind == 'equipment':
             new_item = item['item']
             if new_item['name'] in owned:
                 continue
+            if equip_sys.requirement_failure(p, new_item) is not None:
+                continue
             cur = p.equipment.get(new_item['slot'])
             if cur is not None and equip_sys.item_score(new_item) <= equip_sys.item_score(cur):
                 continue
+            prio = 0
+        elif kind == 'capstone_upgrade':
+            prio = 1
         elif kind == 'skill':
-            if item['sid'] in p.skills or progression.skill_slots_used(p) >= MAX_SKILLS:
+            if item['sid'] in p.skills or progression.skill_slots_used(p) >= progression.skill_cap(p):
                 continue
+            prio = 1
         elif kind == 'skill_upgrade':
             if item['sid'] not in p.skills:
                 continue
-            if progression.skill_level(p, item['sid']) >= progression.max_skill_level(item['sid']):
+            if progression.skill_level(p, item['sid']) >= progression.max_skill_level(item['sid'], p):
                 continue
+            prio = 1
         elif kind == 'potion':
-            if p.potions >= 3:
+            if p.potions >= 5:
                 continue
+            prio = 0 if p.potions < 2 else 4
         elif kind == 'mana':
-            if p.mana_potions >= 2:
+            if p.mana_potions >= 3:
                 continue
+            prio = 4 if p.mana_potions < 1 else 5
         elif kind == 'elixir':
-            if p.gold < item['price'] + 60:
+            if p.gold < item['price'] + 30:
                 continue
-        return str(idx)
-    return None
+            prio = 2
+        elif kind == 'buff_potion':
+            cid = item.get('cid')
+            if p.bag_count(cid) >= 3 or p.gold < item['price'] + 30:
+                continue
+            prio = 3
+        elif kind == 'hidden_potion':
+            if p.gold < item['price'] + 30:
+                continue
+            prio = 1
+        else:
+            prio = 6
+        cands.append((prio, idx))
+    if not cands:
+        return None
+    cands.sort()
+    return slot_key(cands[0][1])
 
 
 def forge_digit(game, options):
-    """选择下一件要铸造升级的装备; 留 40 金币余量, 没有则返回 None。"""
+    """选择下一件要铸造升级的装备; 留 40 金币余量, 属性需求不足的跳过。"""
     p = game.player
     for idx, item in enumerate(options, 1):
+        attr = equip_sys.req_attr_for(item['slot'], item['name'])
+        need = equip_sys.req_value(item['tier'], item['quality'], item['level'] + 1)
+        if p.attr(attr) < need:
+            continue
         if p.gold >= shop_sys.forge_cost(item, game.depth) + 40:
-            return str(idx)
+            return slot_key(idx)
     return None
 
 
 def compare_key(game, ov):
-    """装备对比面板的选择: 更好就换上, 否则丢弃/不买; 背包里的较差装备直接丢弃。"""
+    """装备对比面板的选择: 更好就换上, 否则丢弃/不买; 属性不满足需求时取消/返回。"""
     new, old = ov['item'], ov['old']
+    if equip_sys.requirement_failure(game.player, new) is not None:
+        return 'q'                       # 属性不足: 放弃购买 / 丢弃 / 返回
     better = old is None or equip_sys.item_score(new) > equip_sys.item_score(old)
     if ov['source'] == 'bag':
         return '1' if better else 'x'
@@ -206,6 +287,9 @@ def run_game(seed, max_steps=200000):
                 digit = shop_buy_digit(game, ov)
                 if digit:
                     game.step(digit)
+                elif (SHOP_REFRESH and shop_sys.can_refresh(ov['refreshes']) and ov['refreshes'] < 8
+                      and game.player.gold >= shop_sys.refresh_cost(game.depth, ov['refreshes']) + 120):
+                    game.step('r')           # 有闲钱时刷新商品, 寻找更好的装备/技能
                 elif id(ov) not in forge_tried and forge_digit(game, shop_sys.forge_options(game.player)):
                     forge_tried.add(id(ov))
                     game.step('u')
@@ -220,6 +304,8 @@ def run_game(seed, max_steps=200000):
             elif ov['type'] == 'replace':
                 # 技能栏已满: 遗忘第一个可替换技能来学习新技能
                 game.step('1')
+            elif ov['type'] == 'fusion':
+                game.step('q')
             elif ov['type'] == 'bag':
                 game.step('q')
             elif ov['type'] == 'sell':

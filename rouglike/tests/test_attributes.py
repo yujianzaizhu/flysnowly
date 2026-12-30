@@ -8,10 +8,10 @@ from game import Game
 from game.config import FLOOR, exp_for_level
 from game.core.entities import Monster
 from game.data import attributes
-from game.data.equipment import AFFIX_POOL, ATTR_MOD_KEYS, REGEN_SCALE
+from game.data.equipment import AFFIX_POOL, ATTR_MOD_KEYS, REGEN_SCALE, TIERS
 from game.data.skills import FLOAT_MODS, PCT_MODS, SKILLS
 from game.systems import equipment as equip_sys
-from game.systems import progression
+from game.systems import progression, shop as shop_sys
 
 
 def _open_arena(game, cx=10, cy=10, half=3):
@@ -310,6 +310,324 @@ class AttributeDisplayTest(unittest.TestCase):
         self.assertIn('智力 11', frame)
         self.assertIn('法伤', frame)
         self.assertIn('法术·火', frame)
+        self.assertIn('命中', frame)
+        self.assertIn('穿透', frame)
+
+
+class HitAndResistCounterTest(unittest.TestCase):
+    """主属性命中对抗闪避, 以及各类对抗怪物抗性的技能与效果。"""
+
+    def test_hit_chance_from_primary_attribute(self):
+        g = Game(seed=1)
+        p = g.player
+        base = p.hit_chance
+        for pick, attr in ((1, 'strength'), (2, 'intellect'), (3, 'dexterity')):
+            g = Game(seed=1)
+            _promote(g, pick)
+            p = g.player
+            before = p.hit_chance
+            setattr(p, attr, getattr(p, attr) + 20)
+            self.assertGreater(p.hit_chance, before, attr)
+
+    def test_player_hit_counteracts_monster_dodge(self):
+        g = Game(seed=5)
+        p = g.player
+        _open_arena(g)
+        g.rng = random.Random(0)
+
+        def dodges(hit_bonus):
+            p.mods['hit'] = hit_bonus
+            count = 0
+            for _ in range(120):
+                m = Monster(11, 10, '灵巧木桩', 'o', 'yellow', 10 ** 6, 10 ** 6, 1, 0, 1, dodge=40)
+                g.monsters = [m]
+                if g._strike_monster(m, mult=1.0)[3]:
+                    count += 1
+            return count
+
+        low = dodges(0)
+        high = dodges(30)
+        self.assertGreater(low, high + 10)
+        self.assertEqual(dodges(90), 0)        # 命中足够高时完全不会闪避
+
+    def test_monster_hit_reduces_player_dodge(self):
+        g = Game(seed=6)
+        p = g.player
+        _open_arena(g)
+        p.mods['dodge'] = 60
+        p.mods['df'] = -100
+        p.mods['hp'] = 10000
+        g.rng = random.Random(1)
+
+        def dodged(monster_hit):
+            count = 0
+            for _ in range(150):
+                p.hp = p.max_hp
+                m = Monster(11, 10, '木桩', 'o', 'yellow', 999, 999, 10, 0, 1, hit=monster_hit)
+                g.monsters = [m]
+                g._monster_attack(m)
+                if p.hp == p.max_hp:
+                    count += 1
+            return count
+
+        self.assertGreater(dodged(0), dodged(40))
+
+    def test_penetration_reduces_monster_resistance(self):
+        g = Game(seed=7)
+        p = g.player
+        p.strength = p.dexterity = p.intellect = 60     # 让伤害足够大, 便于比较抗性削减
+        _open_arena(g)
+        g.rng = random.Random(2)
+
+        def total(dmg_type, pen_mod, pen_value):
+            p.mods['phys_pen'] = p.mods['magic_pen'] = p.mods['elem_pen'] = 0
+            p.mods[pen_mod] = pen_value
+            g.rng = random.Random(2)
+            out = 0
+            for _ in range(40):
+                m = Monster(11, 10, '抗性木桩', 'o', 'yellow', 10 ** 6, 10 ** 6, 1, 0, 1,
+                            phys_res=50, magic_res=50, elem_res=50)
+                g.monsters = [m]
+                out += g._strike_monster(m, mult=1.0, dmg_type=dmg_type, elemental=True)[0]
+            return out
+
+        for dmg_type, pen_mod in (('physical', 'phys_pen'), ('magic', 'magic_pen')):
+            base = total(dmg_type, pen_mod, 0)
+            with_pen = total(dmg_type, pen_mod, 30)
+            self.assertGreater(with_pen, base, dmg_type)
+
+    def test_refract_and_reflect_resist(self):
+        g = Game(seed=8)
+        p = g.player
+        _open_arena(g, cx=10, cy=10, half=6)
+        g.rng = random.Random(3)
+        far = Monster(14, 10, '折射木桩', 'o', 'yellow', 10 ** 6, 10 ** 6, 1, 0, 1, magic_refract=20)
+        g.monsters = [far]
+        p.mods['refract_resist'] = 0
+        base = sum(g._strike_monster(far, mult=1.0, dmg_type='magic')[0] for _ in range(30))
+        p.mods['refract_resist'] = 100
+        resisted = sum(g._strike_monster(far, mult=1.0, dmg_type='magic')[0] for _ in range(30))
+        self.assertGreater(resisted, base)
+
+        # 反射抵抗削弱魔法反射概率
+        p.hp = p.max_hp
+        p.mods['reflect_resist'] = 0
+        hp0 = p.hp
+        for _ in range(20):
+            m = Monster(11, 10, '反射木桩', 'o', 'yellow', 10 ** 6, 10 ** 6, 1, 0, 1, magic_reflect=100)
+            g.monsters = [m]
+            g._strike_monster(m, mult=1.0, dmg_type='magic')
+        self.assertLess(p.hp, hp0)
+        p.hp = p.max_hp
+        p.mods['reflect_resist'] = 100
+        hp1 = p.hp
+        for _ in range(20):
+            m = Monster(11, 10, '反射木桩', 'o', 'yellow', 10 ** 6, 10 ** 6, 1, 0, 1, magic_reflect=100)
+            g.monsters = [m]
+            g._strike_monster(m, mult=1.0, dmg_type='magic')
+        self.assertEqual(p.hp, hp1)
+
+    def test_counter_skills_exist_with_moderate_values(self):
+        # 对抗抗性的技能: 穿甲/破法/碎甲/命中/折射抵抗/反射抵抗, 数值保持温和 (<=8)
+        counter_mods = {'hit', 'phys_pen', 'magic_pen', 'elem_pen', 'refract_resist', 'reflect_resist'}
+        found = {}
+        for sid, sk in SKILLS.items():
+            if sk['type'] == 'passive':
+                for key in counter_mods & set(sk.get('mods', {})):
+                    found[key] = max(found.get(key, 0), sk['mods'][key])
+                    self.assertLessEqual(sk['mods'][key], 15, (sid, key))
+                    if key in ('hit', 'phys_pen', 'magic_pen', 'elem_pen'):
+                        self.assertLessEqual(sk['mods'][key], 8, (sid, key))
+            if sk.get('debuff'):
+                key, value, turns = sk['debuff']
+                self.assertIn(key, ('phys_res', 'magic_res', 'elem_res', 'dodge'))
+                self.assertLessEqual(value, 15, sid)
+                self.assertGreaterEqual(turns, 2)
+        for key in counter_mods:
+            self.assertIn(key, found, key)
+        for sid in ('armor_crush', 'spell_break', 'shatter_shot', 'shadow_pierce', 'death_mark'):
+            self.assertIn('debuff', SKILLS[sid], sid)
+
+    def test_skill_debuff_lowers_resist_and_expires(self):
+        from game.config import STATUS_TURN_BONUS
+        g = Game(seed=9)
+        p = g.player
+        _open_arena(g)
+        p.mp = 50
+        g._learn_skill('armor_crush')
+        m = Monster(11, 10, '重甲木桩', 'o', 'yellow', 10 ** 6, 10 ** 6, 1, 0, 1, phys_res=30)
+        g.monsters = [m]
+        g.visible = {(m.x, m.y), (p.x, p.y)}
+        g._cast_skill('armor_crush')
+        self.assertEqual(m.eff('phys_res'), 30 - 12)
+        # 状态类效果持续时间被延长 (基础 3 回合 + STATUS_TURN_BONUS)
+        self.assertEqual(m.debuffs[0]['turns'], 3 + STATUS_TURN_BONUS)
+        for _ in range(3 + STATUS_TURN_BONUS):
+            g._tick_monster(m)
+        self.assertEqual(m.debuffs, [])
+        self.assertEqual(m.eff('phys_res'), 30)
+
+
+class EquipmentRequirementTest(unittest.TestCase):
+    """装备属性需求: 等阶/品质/强化越高要求越高, 不同武器要求不同属性; 不满足无法装备。"""
+
+    def _item(self, tier='gold', quality='fine', slot='weapon', name='铁剑', level=0):
+        return {'kind': 'equipment', 'name': name, 'slot': slot, 'tier': tier, 'quality': quality,
+                'level': level, 'max_level': TIERS[tier]['max_level'],
+                'base_mods': {'atk': 5}, 'mods': {}}
+
+    def _make(self, **kw):
+        item = self._item(**kw)
+        equip_sys.recalc(item)
+        return item
+
+    def test_requirement_grows_with_tier_quality_and_forge(self):
+        from game.systems.equipment import req_value
+        self.assertLess(req_value('silver', 'common'), req_value('gold', 'common'))
+        self.assertLess(req_value('gold', 'common'), req_value('epic', 'common'))
+        self.assertLess(req_value('epic', 'common'), req_value('legendary', 'common'))
+        self.assertLess(req_value('legendary', 'common'), req_value('god', 'common'))
+        self.assertLess(req_value('gold', 'common'), req_value('gold', 'transcendent'))
+        self.assertLess(req_value('epic', 'fine', 0), req_value('epic', 'fine', 1))
+        # 装备的属性需求随强化等级同步提高
+        item = self._make(tier='epic', quality='fine', level=0)
+        req0 = item['req']['strength']
+        item['level'] = 1
+        equip_sys.recalc(item)
+        self.assertEqual(item['req']['strength'], req0 + 1)
+
+    def test_weapon_requirement_depends_on_weapon_kind(self):
+        sword = self._make(name='精钢剑')
+        dagger = self._make(name='匕首')
+        staff = self._make(name='符文法杖')
+        self.assertEqual(list(sword['req']), ['strength'])
+        self.assertEqual(list(dagger['req']), ['dexterity'])
+        self.assertEqual(list(staff['req']), ['intellect'])
+        # 非武器按部位要求: 衣服/头盔偏力量, 裤子/鞋子偏敏捷, 饰品偏智力
+        self.assertEqual(list(self._make(slot='armor', name='皮甲')['req']), ['strength'])
+        self.assertEqual(list(self._make(slot='shoes', name='皮靴')['req']), ['dexterity'])
+        self.assertEqual(list(self._make(slot='accessory', name='银戒')['req']), ['intellect'])
+
+    def test_cannot_equip_when_attribute_too_low(self):
+        g = Game(seed=1)
+        p = g.player
+        p.strength = p.dexterity = p.intellect = 4
+        sword = self._make(tier='legendary', quality='fine', name='龙牙剑')
+        fail = equip_sys.requirement_failure(p, sword)
+        self.assertIsNotNone(fail)
+        self.assertIn('力量不足', fail)
+        # 对比面板: 按 1/3 换上都会被拒绝
+        g.overlay = {'type': 'compare', 'item': sword, 'old': None, 'source': 'pickup',
+                     'stock': None, 'bag_index': None, 'return_overlay': None, 'note': ''}
+        g.step('1')
+        self.assertIn('无法装备', g.overlay['note'])
+        self.assertEqual(p.equipment, {})
+        g.step('2')                            # 可以放入背包
+        self.assertEqual([it['name'] for it in p.bag_items], ['龙牙剑'])
+        # 属性足够后可以从背包换上
+        p.strength = 60
+        g.overlay = {'type': 'compare', 'item': sword, 'old': None, 'source': 'bag',
+                     'stock': None, 'bag_index': 0, 'return_overlay': None, 'note': ''}
+        g.step('1')
+        self.assertEqual(p.equipment['weapon']['name'], '龙牙剑')
+
+    def test_forge_blocked_when_requirement_not_met(self):
+        g = Game(seed=2)
+        p = g.player
+        p.gold = 9999
+        p.strength = 5
+        epic = self._make(tier='epic', quality='fine', name='雷霆战锤')   # 力量系武器, 需求 11
+        epic['level'] = 0
+        equip_sys.recalc(epic)
+        equip_sys.equip_item(p, epic)          # 直接装备 (绕过检查) 以测试强化限制
+        ok, msg = shop_sys.forge(p, epic, g.depth)
+        self.assertFalse(ok)
+        self.assertIn('力量不足', msg)
+        p.strength = 50
+        ok, msg = shop_sys.forge(p, epic, g.depth)
+        self.assertTrue(ok, msg)
+
+    def test_drain_below_requirement_auto_unequips(self):
+        g = Game(seed=3)
+        p = g.player
+        p.strength = 12
+        sword = self._make(tier='gold', quality='fine', name='精钢剑')   # 需求 7
+        equip_sys.equip_item(p, sword)
+        p.hp = p.max_hp
+        g._drain_stat('strength', 60)          # 12 → 4, 低于需求
+        self.assertNotIn('weapon', p.equipment)
+        self.assertIn('精钢剑', [it['name'] for it in p.bag_items])
+        self.assertTrue(any('自动卸下' in txt for txt, _c in g.messages))
+
+    def test_character_panel_allows_bag_swap_with_digit(self):
+        from game.ui import render, terminal
+        from game.ui.text import strip_ansi
+        terminal._COLOR = False
+        g = Game(seed=4)
+        p = g.player
+        p.strength = p.dexterity = p.intellect = 60
+        old = self._make(tier='gold', quality='fine', name='铁剑', level=0)
+        new = self._make(tier='epic', quality='fine', name='暗影之刃', level=0)
+        equip_sys.equip_item(p, old)
+        p.bag_items = [new]
+        g.step('c')
+        # 翻到装备页
+        for _ in range(5):
+            frame = strip_ansi(render.render_screen(g))
+            if '背包装备' in frame or '背包中的装备' in frame:
+                break
+            g.step('d')
+        frame = strip_ansi(render.render_screen(g))
+        self.assertIn('1. ', frame)
+        self.assertIn('暗影之刃', frame)
+        g.step('1')                              # 数字键选择背包中的装备 → 打开对比
+        self.assertEqual(g.overlay['type'], 'compare')
+        self.assertEqual(g.overlay['source'], 'bag')
+        g.step('1')                              # 换上 (旧的放回背包)
+        self.assertEqual(p.equipment['weapon']['name'], '暗影之刃')
+        self.assertEqual([it['name'] for it in p.bag_items], ['铁剑'])
+        self.assertEqual(g.overlay['type'], 'character')   # 回到人物属性面板
+        g.step('q')
+        self.assertIsNone(g.overlay)
+
+
+class CritTuningTest(unittest.TestCase):
+    """暴击调整: 技能暴击加成为普通攻击的一半; 暴击率有上限。"""
+
+    def _strike(self, game, skill, seed=5):
+        from game.core.entities import Monster as _M
+        p = game.player
+        p.mods['crit_mult'] = 100
+        p.mods['crit'] = 100
+        p.mods['skill_crit'] = 100
+        dummy = _M(p.x + 1, p.y, '木桩', 'o', 'yellow', 10 ** 7, 10 ** 7, 0, 0, 1)
+        game.monsters = [dummy]
+        game.rng = random.Random(seed)
+        return game._strike_monster(dummy, mult=1.0, skill=skill)
+
+    def test_skill_crit_bonus_is_half_of_basic_attack(self):
+        from game.config import SKILL_CRIT_DAMAGE_FACTOR, CRIT_CHANCE_CAP
+        self.assertAlmostEqual(SKILL_CRIT_DAMAGE_FACTOR, 0.5)
+        self.assertLessEqual(CRIT_CHANCE_CAP, 60)
+        g = Game(seed=3)
+        _open_arena(g)
+        for seed in range(10):          # 暴击率有上限: 选一个这次随机判定暴击的种子
+            basic, crit_b, _, _ = self._strike(g, skill=False, seed=seed)
+            if not crit_b:
+                continue
+            skill, crit_s, _, _ = self._strike(g, skill=True, seed=seed)
+            self.assertTrue(crit_s)
+            # 普通攻击暴击加成 50%+100% = x2.5; 技能只有一半加成 50%+50% = x2.0
+            self.assertAlmostEqual(skill / basic, 2.0 / 2.5, delta=0.03)
+            break
+        else:
+            self.fail('10 个随机种子内未出现暴击')
+
+    def test_crit_chance_has_cap(self):
+        from game.systems import combat
+        rng = random.Random(1)
+        crits = sum(1 for _ in range(3000) if combat.roll_hit(10, 0, rng, crit=500)[1])
+        self.assertLessEqual(crits / 3000, 0.66)
 
 
 if __name__ == '__main__':

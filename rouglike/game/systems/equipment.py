@@ -1,18 +1,22 @@
 # -*- coding: utf-8 -*-
 """装备系统: 随机生成、穿戴/替换、铸造升级、价格与展示。"""
 
-from ..data.equipment import (AFFIX_POOL, ATTR_AFFIX_SCALE, ATTR_MOD_KEYS, EQUIP_NAMES,
-                              FORGE_BASE_COST, FORGE_LEVEL_BONUS, PCT_AFFIX_GROWTH, QUALITIES,
-                              QUALITY_INFO, SETS, SET_BY_NAME, SET_PIECE_CHANCE, SLOTS,
-                              SLOT_LABELS, SLOT_MAIN_STATS, TIERS, TIER_WEIGHTS)
+from ..data.attributes import ATTR_LABELS
+from ..data.equipment import (AFFIX_POOL, AFFIX_ROLL_RANGE, ATTR_AFFIX_SCALE, ATTR_MOD_KEYS,
+                              EQUIP_NAMES, FORGE_BASE_COST, FORGE_LEVEL_BONUS, ITEM_ROLL_RANGE,
+                              PCT_AFFIX_GROWTH, PRICE_DEPTH_FLAT, PRICE_DEPTH_RATE,
+                              PRICE_DEPTH_START, QUALITIES, QUALITY_INFO, SETS, SET_BY_NAME,
+                              SET_PIECE_CHANCE, SLOTS, SLOT_LABELS, SLOT_MAIN_STATS, TIERS,
+                              TIER_WEIGHTS, req_attr_for, req_value)
 from ..data.skills import FLOAT_MODS, MOD_LABELS, PCT_MODS, describe_mods, fmt_num
 
 # 用于价值评估的权重 (Bot 与界面展示用)
 _SCORE_WEIGHTS = {
-    'atk': 10, 'atk_pct': 2, 'df': 6, 'hp_pct': 2, 'max_mp': 1, 'crit': 2, 'crit_mult': 1,
-    'dodge': 2, 'dmg_reduce': 2, 'spell_pct': 2, 'lifesteal_kill': 2, 'mp_regen': 2,
-    'thorns': 1, 'execute': 1, 'hp_regen': 3, 'lifesteal_hit': 2, 'mana_shield': 1,
-    'strength': 14, 'dexterity': 14, 'intellect': 14, 'magic': 8, 'hp': 1, 'skill_crit': 2,
+    'atk': 10, 'atk_pct': 3, 'df': 6, 'df_pct': 2, 'hp_pct': 5, 'max_mp': 1, 'mp_pct': 1,
+    'crit': 3, 'crit_mult': 1.2, 'dodge': 3, 'dmg_reduce': 4, 'spell_pct': 3,
+    'lifesteal_kill': 2, 'mp_regen': 2, 'thorns': 1, 'execute': 1, 'hp_regen': 3,
+    'lifesteal_hit': 2, 'mana_shield': 1.5, 'strength': 12, 'dexterity': 12, 'intellect': 12,
+    'magic': 8, 'hp': 1, 'skill_crit': 3, 'hit': 8,
 }
 # 小数型词缀 (回血/回蓝类): 缩放后保留 2 位小数, 不强制取整为 1
 _SMALL_MOD_KEYS = FLOAT_MODS
@@ -40,9 +44,36 @@ def scale_mods(base_mods, mult):
 
 
 def recalc(item):
-    """按强化等级重新计算装备属性 (每级 +25%)。"""
+    """按强化等级重新计算装备属性 (每级 +25%) 与属性需求。"""
     recalc_factor = 1 + FORGE_LEVEL_BONUS * item['level']
     item['mods'] = scale_mods(item['base_mods'], recalc_factor)
+    attr = req_attr_for(item['slot'], item['name'])
+    item['req'] = {attr: req_value(item['tier'], item['quality'], item['level'])}
+
+
+def req_of(item):
+    """装备的属性需求 {属性名: 数值}。"""
+    if not item:
+        return {}
+    return item.get('req', {})
+
+
+def req_text(item):
+    """属性需求文本, 例如 '力量 12'。"""
+    return ', '.join(f'{ATTR_LABELS.get(a, a)} {v}' for a, v in req_of(item).items())
+
+
+def requirement_failure(player, item):
+    """穿戴该装备的属性条件; 满足返回 None, 否则返回不足说明。"""
+    for attr, need in req_of(item).items():
+        have = player.attr(attr)
+        if have < need:
+            return f'{ATTR_LABELS.get(attr, attr)}不足: 需要 {need} (当前 {have})'
+    return None
+
+
+def can_equip(player, item):
+    return requirement_failure(player, item) is None
 
 
 def _pick_tier(rng, depth):
@@ -88,7 +119,9 @@ def generate_equipment(rng, depth, tier=None, slot=None, exclude_names=()):
 def _build(rng, tier, slot, name, set_id=None):
     t = TIERS[tier]
     quality = _pick_quality(rng, tier)
-    mult = t['power'] * QUALITY_INFO[quality]['mult']
+    # 随机浮动: 同一等阶/品质的装备每次生成时数值都不同
+    roll = rng.uniform(*ITEM_ROLL_RANGE)
+    mult = t['power'] * QUALITY_INFO[quality]['mult'] * roll
 
     base_mods = {}
     main = SLOT_MAIN_STATS[slot]
@@ -98,7 +131,9 @@ def _build(rng, tier, slot, name, set_id=None):
     pool = [k for k in AFFIX_POOL if k not in main]
     affix_count = min(t['affixes'], len(pool))
     for k in rng.sample(pool, affix_count):
-        base_mods[k] = base_mods.get(k, 0) + _apply_scale(k, AFFIX_POOL[k], _affix_factor(k, mult))
+        affix_mult = mult * rng.uniform(*AFFIX_ROLL_RANGE)
+        base_mods[k] = base_mods.get(k, 0) + _apply_scale(k, AFFIX_POOL[k],
+                                                          _affix_factor(k, affix_mult))
 
     item = {
         'kind': 'equipment', 'name': name, 'slot': slot, 'tier': tier, 'quality': quality,
@@ -111,11 +146,13 @@ def _build(rng, tier, slot, name, set_id=None):
 
 
 def price_of(item, depth):
-    """商店售价: 等阶/品质/强化等级/深度 越高越贵。"""
+    """商店售价: 等阶/品质/强化等级 越高越贵, 且随层数明显上涨 (高层金币有处可花)。"""
     t = TIERS[item['tier']]
     q = QUALITY_INFO[item['quality']]
     base = t['price'] * q['price_mult'] * (1 + FORGE_LEVEL_BONUS * item['level'])
-    return int(base) + depth * 6
+    depth = max(0, depth)
+    over = max(0, depth - PRICE_DEPTH_START)
+    return int(base * (1 + PRICE_DEPTH_RATE * over * over)) + PRICE_DEPTH_FLAT * depth
 
 
 def sell_value(item):

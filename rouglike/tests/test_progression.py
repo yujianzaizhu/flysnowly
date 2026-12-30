@@ -6,7 +6,7 @@ import unittest
 from game import Game
 from game.config import SKILL_REROLL_BASE, exp_for_level
 from game.data.classes import CLASSES
-from game.data.skills import SKILLS
+from game.data.skills import HEART_SKILLS, SKILLS
 
 
 def _level_player_to(game, lvl):
@@ -45,7 +45,7 @@ class ProgressionTest(unittest.TestCase):
         self.assertEqual(p.cls, 'warrior')
         self.assertEqual(g.overlay['type'], 'skill')
         self.assertEqual(g.overlay['picks'], 2)      # 每次转职可学习 2 个技能
-        self.assertEqual(len(g.overlay['options']), 3)
+        self.assertEqual(len(g.overlay['options']), 5)
         for sid in g.overlay['options']:
             self.assertIn(sid, CLASSES['warrior']['skills'])
 
@@ -80,7 +80,10 @@ class ProgressionTest(unittest.TestCase):
         self.assertEqual(p.mods['hp_pct'], 16)
         self.assertEqual(p.mods['df'], 2)
 
-    def test_promotion_ladder_5_10_15(self):
+    def test_promotion_ladder_smooth_levels(self):
+        from game.config import PROMOTION_LEVELS
+        from game.systems import progression
+        self.assertEqual(PROMOTION_LEVELS, (5, 12, 20))     # 第一次 5 级, 之后平滑推进, 不再 15 级顶阶
         g = Game(seed=2)
         p = g.player
         _level_player_to(g, 5)
@@ -88,8 +91,14 @@ class ProgressionTest(unittest.TestCase):
         g.step('1')  # 选技能 1/2
         g.step('q')  # 跳过第 2 个技能
 
+        # 10 级不再是转职等级
         _level_player_to(g, 10)
         self.assertEqual(p.lvl, 10)
+        self.assertIsNone(g.overlay)
+        self.assertEqual(p.cls, 'warrior')
+
+        _level_player_to(g, 12)
+        self.assertEqual(p.lvl, 12)
         self.assertEqual(g.overlay['type'], 'class')
         self.assertEqual(g.overlay['options'], ['berserker', 'paladin'])
         g.step('1')
@@ -97,12 +106,17 @@ class ProgressionTest(unittest.TestCase):
         self.assertEqual(g.overlay['type'], 'skill')
         g.step('1')
         g.step('q')
-        from game.systems import progression
         self.assertEqual(progression.skill_slots_used(p), 2)   # 职业技能不占技能栏
 
-        # 15 级: 单分支自动晋升, 直接进入技能选择
+        # 15 级不再是顶阶
         _level_player_to(g, 15)
         self.assertEqual(p.lvl, 15)
+        self.assertIsNone(g.overlay)
+        self.assertEqual(p.cls, 'berserker')
+
+        # 20 级: 单分支自动晋升顶阶, 直接进入技能选择
+        _level_player_to(g, 20)
+        self.assertEqual(p.lvl, 20)
         self.assertEqual(p.cls, 'wargod')
         self.assertEqual(g.overlay['type'], 'skill')
         g.step('1')
@@ -111,7 +125,9 @@ class ProgressionTest(unittest.TestCase):
         self.assertIsNone(g.overlay)
 
     def test_promotion_learns_two_skills_and_can_replace(self):
+        from game.config import MAX_SKILLS
         from game.systems import progression
+        self.assertEqual(MAX_SKILLS, 10)          # 技能栏上限 10
         g = Game(seed=2)
         p = g.player
         _level_player_to(g, 5)
@@ -123,10 +139,11 @@ class ProgressionTest(unittest.TestCase):
         self.assertEqual(progression.skill_slots_used(p), 2)
         self.assertIn('heart_warrior', p.skills)
 
-        # 技能栏塞满后, 转职学习新技能会进入替换面板
-        g.player.skills += ['agility', 'precision', 'snipe', 'volley']
-        g.player.skill_levels.update({s: 1 for s in ('agility', 'precision', 'snipe', 'volley')})
-        self.assertEqual(progression.skill_slots_used(p), 6)
+        # 技能栏塞满 (10 个) 后, 转职学习新技能会进入替换面板
+        extra = ['agility', 'precision', 'snipe', 'volley', 'poison_blade', 'fireball', 'toughness', 'iron_wall']
+        g.player.skills += extra
+        g.player.skill_levels.update({s: 1 for s in extra})
+        self.assertEqual(progression.skill_slots_used(p), 10)
         g.overlay = {'type': 'skill', 'cls': 'warrior', 'options': ['battle_cry'], 'rerolls': 0,
                      'picks': 1, 'note': ''}
         g.step('1')
@@ -135,8 +152,30 @@ class ProgressionTest(unittest.TestCase):
         g.step('1')                              # 遗忘第一个可替换技能
         self.assertNotIn(old_skill, p.skills)
         self.assertIn('battle_cry', p.skills)
-        self.assertEqual(progression.skill_slots_used(p), 6)
+        self.assertEqual(progression.skill_slots_used(p), 10)
         self.assertIsNone(g.overlay)
+
+    def test_promotion_skills_show_effects_in_replace_panel(self):
+        from game.ui import render, terminal
+        from game.ui.text import strip_ansi
+        terminal._COLOR = False
+        g = Game(seed=2)
+        p = g.player
+        skills = ['toughness', 'heavy_strike', 'whirlwind', 'battle_cry', 'iron_wall',
+                  'bloodthirst', 'snipe', 'fireball', 'g_sharp', 'g_tough']
+        p.skills = list(skills)
+        p.skill_levels = {sid: 2 for sid in skills}
+        g.overlay = {'type': 'skill', 'cls': 'warrior', 'options': ['unyielding'], 'rerolls': 0,
+                     'picks': 1, 'note': ''}
+        g.step('1')
+        self.assertEqual(g.overlay['type'], 'replace')
+        frame = strip_ansi(render.render_screen(g))
+        self.assertIn('当前效果', frame)
+        self.assertIn('最大生命 +18%', frame)       # toughness Lv.2 的具体效果
+        if g.overlay['pages'] > 1:
+            g.step('d')
+            frame = strip_ansi(render.render_screen(g))
+        self.assertIn('0. [', frame)                # 第 10 个技能用 0 键
 
     def test_key_level_stats(self):
         from game.data.attributes import KEY_LEVEL_ATTR_GAIN
@@ -269,7 +308,7 @@ class HeartSkillTest(unittest.TestCase):
         self.assertGreater(p.df, base[1])
         self.assertGreater(p.max_hp, base[2])
         self.assertEqual(p.mod('dodge'), 10)
-        self.assertEqual(p.mod('crit_mult'), 10)
+        self.assertEqual(p.mod('crit_mult'), HEART_SKILLS['heart_warrior']['mods']['crit_mult'])
         self.assertEqual(p.mod('stun_chance'), 5)
         self.assertEqual(p.mod('atk_pct'), 10)
         self.assertEqual(p.mod('hp_pct'), 10)
@@ -294,7 +333,7 @@ class HeartSkillTest(unittest.TestCase):
         p = g.player
         self.assertEqual(p.mod('mp_pct'), 10)
         self.assertGreaterEqual(p.mod('spell_pct'), 10)
-        self.assertEqual(p.mod('spell_crit'), 10)
+        self.assertEqual(p.mod('spell_crit'), HEART_SKILLS['heart_mage']['mods']['spell_crit'])
         self.assertEqual(p.mod('skill_range'), 1)
         self.assertEqual(p.mod('fov_pct'), 100)
         p.mp = 0
@@ -302,7 +341,9 @@ class HeartSkillTest(unittest.TestCase):
         g.monsters = [target]
         g._on_monster_killed(target)
         self.assertEqual(p.mp, 1)   # 击杀回蓝 (微量)
-        self.assertIn('法力', g.messages[-1][0])
+        self.assertTrue(any('法力' in txt for txt, _c in list(g.messages)[-3:]))
+        # 本层怪物清空时会有提示
+        self.assertTrue(any('已全部清除' in txt for txt, _c in g.messages))
 
     def test_spell_crit_applies_to_spells_only(self):
         from game.core.entities import Monster

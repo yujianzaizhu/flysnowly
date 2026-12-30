@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """怪物数据表: 30 层模板、等阶(普通/精英/头领/领主)、抗性、技能与 Boss 机制。
 
 模板元组:
@@ -10,14 +10,17 @@
 模板的 生命/攻击/经验 为「最低出现深度」时的数值, 更深的层按 GROWTH_* 指数放大。
 """
 
-from ..config import MAX_DEPTH
+from ..config import (HAZARD_TURNS, MAX_DEPTH, MONSTER_ACTIVE_LEVEL_GROWTH,
+                      MONSTER_SKILL_LEVEL_GROWTH, MONSTER_SKILL_MAX_LEVEL)
 
 # 怪物强度随层数增长 (幂函数曲线: 与玩家等级/属性/装备的成长曲线匹配)
 # 生命/攻击/经验/金币 的基准值按层数换算, 再乘上物种倍率与等阶倍率。
-HP_BASE, HP_POW = 11.0, 1.325
-ATK_BASE, ATK_POW = 3.6, 1.165
-XP_BASE, XP_POW = 6.0, 1.30
-GOLD_BASE, GOLD_POW = 6.0, 0.90
+# 成长指数比旧版更高 (HP 1.38 / ATK 1.19): 高层怪物成长更快, 需要装备/技能/药剂配合
+# (通关率保持在 5% 以下); 基准值相应下调, 使前中期节奏与旧版接近
+HP_BASE, HP_POW = 10.0, 1.43
+ATK_BASE, ATK_POW = 3.4, 1.23
+XP_BASE, XP_POW = 6.0, 1.32
+GOLD_BASE, GOLD_POW = 6.0, 0.92
 
 
 def _curve(base, power, depth):
@@ -43,17 +46,41 @@ def depth_gold(depth):
     """该层普通怪物的基准金币。"""
     return max(1, int(round(_curve(GOLD_BASE, GOLD_POW, depth))))
 
-# 怪物等阶: 属性倍率与掉落
+# 怪物等阶: 属性倍率与掉落 (drop_chance 等为基础概率, 实际概率按层数线性成长, 见 drop_rates)
 GRADES = {
     'normal': {'name': '', 'hp': 1.0, 'atk': 1.0, 'df': 0, 'xp': 1.0, 'gold': 1.0,
                'drop_chance': 0.0, 'skill_chance': 0.0, 'potion_chance': 0.0, 'label': '普通'},
     'elite': {'name': '精英', 'hp': 1.6, 'atk': 1.25, 'df': 0, 'xp': 2.0, 'gold': 2.0,
               'drop_chance': 0.0, 'skill_chance': 0.0, 'potion_chance': 0.0, 'label': '精英'},
     'head': {'name': '头领', 'hp': 2.3, 'atk': 1.45, 'df': 1, 'xp': 3.2, 'gold': 3.2,
-             'drop_chance': 0.18, 'skill_chance': 0.06, 'potion_chance': 0.40, 'label': '头领'},
+             'drop_chance': 0.10, 'skill_chance': 0.03, 'potion_chance': 0.25, 'label': '头领'},
     'lord': {'name': '领主', 'hp': 3.4, 'atk': 1.7, 'df': 2, 'xp': 5.0, 'gold': 5.0,
-             'drop_chance': 0.55, 'skill_chance': 0.12, 'potion_chance': 0.85, 'label': '领主'},
+             'drop_chance': 0.35, 'skill_chance': 0.07, 'potion_chance': 0.50, 'label': '领主'},
 }
+
+# 掉落概率随层数线性成长: 基础概率 + 每层增量 × 层数 (有上限)
+DROP_EQUIP_PER_DEPTH = 0.012
+DROP_CONSUMABLE_PER_DEPTH = 0.012
+DROP_SKILL_PER_DEPTH = 0.004
+DROP_CAPS = {'equipment': 0.90, 'consumable': 0.95, 'skill': 0.50}
+
+
+def drop_rates(grade, depth):
+    """该等阶怪物在指定层数的掉落概率 (随层数线性成长)。
+
+    只有头领 (head) 与领主 (lord) 会掉落; 普通/精英始终不掉落。
+    返回 {'equipment': 装备, 'consumable': 消耗品, 'skill': 种族技能}。
+    """
+    g = GRADES.get(grade, GRADES['normal'])
+    if grade not in ('head', 'lord'):
+        return {'equipment': 0.0, 'consumable': 0.0, 'skill': 0.0}
+    d = max(1, depth)
+    return {
+        'equipment': min(DROP_CAPS['equipment'], g['drop_chance'] + DROP_EQUIP_PER_DEPTH * d),
+        'consumable': min(DROP_CAPS['consumable'],
+                          g['potion_chance'] + DROP_CONSUMABLE_PER_DEPTH * d),
+        'skill': min(DROP_CAPS['skill'], g['skill_chance'] + DROP_SKILL_PER_DEPTH * d),
+    }
 
 # 等阶配色: 难度越高颜色越醒目 (普通怪使用种族本色)
 GRADE_COLORS = {
@@ -170,22 +197,23 @@ MONSTER_SKILLS = {
              'desc': '回复 12% 最大生命'},
     'demon_rage': {'name': '恶魔之怒', 'type': 'active', 'kind': 'buff', 'atk_pct': 30, 'turns': 3, 'cooldown': 5,
                    'desc': '3 回合内攻击 +30%'},
-    # ---- 被动 ----
-    'rat_instinct': {'name': '鼠群本能', 'type': 'passive', 'dodge': 12, 'desc': '闪避率 +12%'},
-    'blood_sucker': {'name': '吸血', 'type': 'passive', 'lifesteal': 25, 'desc': '攻击回复伤害的 25%'},
-    'bat_echo': {'name': '回声定位', 'type': 'passive', 'crit': 20, 'desc': '暴击率 +20%'},
-    'goblin_cunning': {'name': '哥布林狡诈', 'type': 'passive', 'dodge': 10, 'desc': '闪避率 +10%'},
-    'spider_sense': {'name': '蛛网感知', 'type': 'passive', 'crit': 15, 'desc': '暴击率 +15%'},
-    'bone_armor': {'name': '白骨护甲', 'type': 'passive', 'dmg_reduce': 20, 'df': 3,
-                   'desc': '受到伤害 -20%, 防御 +3'},
-    'orc_tough': {'name': '兽人血脉', 'type': 'passive', 'atk_pct': 15, 'desc': '攻击 +15%'},
-    'stone_skin': {'name': '石肤', 'type': 'passive', 'dmg_reduce': 30, 'df': 2, 'desc': '受到伤害 -30%, 防御 +2'},
-    'gargoyle_wing': {'name': '石像鬼之翼', 'type': 'passive', 'dodge': 15, 'df': 4,
-                      'desc': '闪避率 +15%, 防御 +4'},
-    'shadow_veil': {'name': '暗影帷幕', 'type': 'passive', 'dodge': 10, 'dmg_reduce': 15,
-                    'desc': '闪避率 +10%, 受到伤害 -15%'},
-    'troll_regen': {'name': '巨魔再生', 'type': 'passive', 'regen': 6, 'desc': '每回合回复 6% 最大生命'},
-    'demon_might': {'name': '恶魔之躯', 'type': 'passive', 'atk_pct': 20, 'desc': '攻击 +20%'},
+    # ---- 被动 (数值为 Lv.1 基础值, 随怪物技能等级 Lv.1~Lv.30 成长, 见 scale_monster_passive) ----
+    'rat_instinct': {'name': '鼠群本能', 'type': 'passive', 'dodge': 2, 'desc': '闪避率提升'},
+    'blood_sucker': {'name': '吸血', 'type': 'passive', 'lifesteal': 2, 'desc': '攻击回复伤害的一定比例'},
+    'bat_echo': {'name': '回声定位', 'type': 'passive', 'crit': 3, 'desc': '暴击率提升'},
+    'goblin_cunning': {'name': '哥布林狡诈', 'type': 'passive', 'dodge': 2, 'desc': '闪避率提升'},
+    'spider_sense': {'name': '蛛网感知', 'type': 'passive', 'crit': 3, 'desc': '暴击率提升'},
+    'bone_armor': {'name': '白骨护甲', 'type': 'passive', 'dmg_reduce': 3, 'df': 1,
+                   'desc': '受到伤害降低, 防御提升'},
+    'orc_tough': {'name': '兽人血脉', 'type': 'passive', 'atk_pct': 3, 'desc': '攻击提升'},
+    'stone_skin': {'name': '石肤', 'type': 'passive', 'dmg_reduce': 3, 'df': 1,
+                   'desc': '受到伤害降低, 防御提升'},
+    'gargoyle_wing': {'name': '石像鬼之翼', 'type': 'passive', 'dodge': 2, 'df': 1,
+                      'desc': '闪避率与防御提升'},
+    'shadow_veil': {'name': '暗影帷幕', 'type': 'passive', 'dodge': 2, 'dmg_reduce': 2,
+                    'desc': '闪避率提升, 受到伤害降低'},
+    'troll_regen': {'name': '巨魔再生', 'type': 'passive', 'regen': 1, 'desc': '每回合回复一定比例最大生命'},
+    'demon_might': {'name': '恶魔之躯', 'type': 'passive', 'atk_pct': 3, 'desc': '攻击提升'},
     # ---- 深层机制: 临时减益 / 永久吸取 / 法力燃烧 ----
     'drain_hp': {'name': '生命汲取', 'type': 'active', 'kind': 'drain', 'stat': 'strength', 'pct': 4,
                  'mult': 1.0, 'cooldown': 4,
@@ -208,24 +236,153 @@ MONSTER_SKILLS = {
     'mana_burn': {'name': '灼魂', 'type': 'active', 'kind': 'mana_burn', 'pct': 30, 'mult': 1.1,
                   'cooldown': 4,
                   'desc': '造成 110% 攻击伤害, 并燃烧目标当前法力的 30%'},
-    # ---- 抗性类被动 (深层 / Boss) ----
-    'spell_ward': {'name': '法术护壁', 'type': 'passive', 'magic_res': 25, 'desc': '受到的魔法伤害 -25% (高魔免)'},
-    'element_ward': {'name': '元素抗性', 'type': 'passive', 'elem_res': 25,
-                     'desc': '受到的火/冰/雷元素伤害额外 -25%'},
-    'magic_refract': {'name': '魔法折射', 'type': 'passive', 'magic_refract': 10,
-                      'desc': '魔法折射: 施法距离每多 1 格, 魔法伤害 -10%'},
-    'magic_reflect': {'name': '魔法反射', 'type': 'passive', 'magic_reflect': 25,
-                      'desc': '25% 概率反射 30% 的魔法伤害给施法者'},
-    'grievous': {'name': '重伤', 'type': 'passive', 'heal_res': 40,
-                 'desc': '被攻击时目标吸血/击杀回复效果 -40%'},
-    'crit_ward': {'name': '暴击减免', 'type': 'passive', 'crit_res': 35, 'desc': '受到的暴击伤害 -35%'},
-    'high_regen': {'name': '高再生', 'type': 'passive', 'regen': 5, 'desc': '每回合回复 5% 最大生命'},
-    'ranged_evade': {'name': '远程闪避', 'type': 'passive', 'ranged_dodge': 30,
-                     'desc': '对 2 格以外的远程攻击额外闪避 30%'},
-    'phys_refract': {'name': '物理折射', 'type': 'passive', 'phys_refract': 10,
-                     'desc': '物理折射: 攻击距离每多 1 格, 物理伤害 -10%'},
-    'physical_ward': {'name': '物理抗性', 'type': 'passive', 'phys_res': 20, 'desc': '受到的物理伤害 -20%'},
+    # ---- 抗性类被动 (深层 / Boss; 数值为 Lv.1 基础值) ----
+    'spell_ward': {'name': '法术护壁', 'type': 'passive', 'magic_res': 4, 'desc': '受到的魔法伤害降低 (高魔免)'},
+    'element_ward': {'name': '元素抗性', 'type': 'passive', 'elem_res': 4,
+                     'desc': '受到的火/冰/雷元素伤害额外降低'},
+    'magic_refract': {'name': '魔法折射', 'type': 'passive', 'magic_refract': 2,
+                      'desc': '魔法折射: 施法距离每多 1 格, 魔法伤害进一步降低'},
+    'magic_reflect': {'name': '魔法反射', 'type': 'passive', 'magic_reflect': 3,
+                      'desc': '有概率反射 30% 的魔法伤害给施法者'},
+    'grievous': {'name': '重伤', 'type': 'passive', 'heal_res': 5,
+                 'desc': '被攻击时目标吸血/击杀回复效果降低'},
+    'crit_ward': {'name': '暴击减免', 'type': 'passive', 'crit_res': 4, 'desc': '受到的暴击伤害降低'},
+    'high_regen': {'name': '高再生', 'type': 'passive', 'regen': 1, 'desc': '每回合回复一定比例最大生命'},
+    'ranged_evade': {'name': '远程闪避', 'type': 'passive', 'ranged_dodge': 4,
+                     'desc': '对 2 格以外的远程攻击额外闪避'},
+    'phys_refract': {'name': '物理折射', 'type': 'passive', 'phys_refract': 2,
+                     'desc': '物理折射: 攻击距离每多 1 格, 物理伤害进一步降低'},
+    'physical_ward': {'name': '物理抗性', 'type': 'passive', 'phys_res': 4, 'desc': '受到的物理伤害降低'},
 }
+
+# ---------------- 怪物技能等级 (Lv.1 ~ Lv.30) ----------------
+# 怪物技能等级 = 所在层数 (封顶 30)。被动数值按等级线性成长:
+#   实际值 = Lv.1 基础值 × (1 + 0.25 × (等级 - 1))  (Lv.1 基础 4% → Lv.25 约 28%)
+# 并且每 10 级获得一层额外增强: Lv10 暴击伤害额外 -10%, Lv20 技能伤害额外 -20%, Lv30 全伤害额外 -10%
+MONSTER_SKILL_PASSIVE_FIELDS = ('dodge', 'crit', 'lifesteal', 'regen', 'dmg_reduce', 'atk_pct',
+                                'df', 'phys_res', 'magic_res', 'elem_res', 'crit_res', 'heal_res',
+                                'ranged_dodge', 'phys_refract', 'magic_refract', 'magic_reflect')
+MONSTER_SKILL_PASSIVE_CAPS = {
+    'dodge': 25, 'crit': 25, 'lifesteal': 25, 'regen': 9, 'dmg_reduce': 40, 'atk_pct': 35,
+    'df': 5, 'phys_res': 50, 'magic_res': 50, 'elem_res': 50, 'crit_res': 45, 'heal_res': 45,
+    'ranged_dodge': 35, 'phys_refract': 18, 'magic_refract': 18, 'magic_reflect': 30,
+}
+# 每 10 级额外增强 (按等级阈值累计)
+MONSTER_SKILL_ENHANCEMENTS = [
+    (10, {'crit_res': 10}, '受到的暴击伤害额外 -10%'),
+    (20, {'skill_res': 20}, '受到的技能伤害额外 -20%'),
+    (30, {'dmg_reduce': 10}, '受到的所有伤害额外 -10%'),
+]
+# 被动数值的字段显示名与描述模板
+_MONSTER_PASSIVE_TEXT = {
+    'dodge': '闪避率 +{v}%', 'crit': '暴击率 +{v}%', 'lifesteal': '攻击吸血 {v}%',
+    'regen': '每回合回复 {v}% 最大生命', 'dmg_reduce': '受到伤害 -{v}%', 'atk_pct': '攻击 +{v}%',
+    'df': '防御 +{v}', 'phys_res': '受到的物理伤害 -{v}%', 'magic_res': '受到的法术伤害 -{v}%',
+    'elem_res': '受到的火/冰/雷元素伤害额外 -{v}%', 'crit_res': '受到的暴击伤害 -{v}%',
+    'heal_res': '被攻击时目标吸血/回复 -{v}%', 'ranged_dodge': '对 2 格以外远程攻击额外闪避 {v}%',
+    'phys_refract': '物理折射: 攻击距离每多 1 格, 物理伤害 -{v}%',
+    'magic_refract': '魔法折射: 施法距离每多 1 格, 法术伤害 -{v}%',
+    'magic_reflect': '{v}% 概率反射 30% 的法术伤害',
+}
+
+
+def monster_skill_level(depth):
+    """怪物技能等级: 等于所在层数 (Lv.1 ~ Lv.30)。"""
+    return max(1, min(MONSTER_SKILL_MAX_LEVEL, int(depth)))
+
+
+def monster_passive_factor(level):
+    """被动技能数值的等级倍率: 1 级 1.0, 每级 +25% 基础值 (Lv.25 = 7.0 倍)。"""
+    lvl = max(1, min(MONSTER_SKILL_MAX_LEVEL, int(level)))
+    return 1 + MONSTER_SKILL_LEVEL_GROWTH * (lvl - 1)
+
+
+def scale_monster_passive(sid, level):
+    """怪物被动技能在指定等级下的数值 (基础值按等级放大并封顶)。"""
+    sk = MONSTER_SKILLS.get(sid)
+    if not sk or sk['type'] != 'passive':
+        return {}
+    factor = monster_passive_factor(level)
+    out = {}
+    for key in MONSTER_SKILL_PASSIVE_FIELDS:
+        base = sk.get(key, 0)
+        if not base:
+            continue
+        value = int(round(base * factor))
+        value = max(1, min(MONSTER_SKILL_PASSIVE_CAPS.get(key, 999), value))
+        out[key] = value
+    if sk.get('attack_range'):
+        out['attack_range'] = sk['attack_range']
+    return out
+
+
+def monster_skill_enhancements(level):
+    """按技能等级累计的每 10 级额外增强: 返回 ({字段: 数值}, [说明文本])。"""
+    lvl = max(1, min(MONSTER_SKILL_MAX_LEVEL, int(level)))
+    mods, notes = {}, []
+    for threshold, enh, text in MONSTER_SKILL_ENHANCEMENTS:
+        if lvl >= threshold:
+            for k, v in enh.items():
+                mods[k] = mods.get(k, 0) + v
+            notes.append(f'Lv.{threshold}增强: {text}')
+    return mods, notes
+
+
+MONSTER_ACTIVE_SCALE = 0.80   # 怪物主动技能倍率整体修正 (控制爆发伤害, 保持通关率 ≤5%)
+
+
+def scale_monster_active(sid, level):
+    """怪物主动技能在指定等级下的数值 (倍率/持续伤害/百分比随等级成长)。"""
+    sk = MONSTER_SKILLS.get(sid)
+    if not sk or sk['type'] != 'active':
+        return None
+    lvl = max(1, min(MONSTER_SKILL_MAX_LEVEL, int(level)))
+    factor = (1 + MONSTER_ACTIVE_LEVEL_GROWTH * (lvl - 1)) * MONSTER_ACTIVE_SCALE
+    out = dict(sk)
+    if out.get('mult'):
+        out['mult'] = round(out['mult'] * factor, 2)
+    if out.get('dot'):
+        turns, dmg = out['dot']
+        out['dot'] = (turns, max(1, int(round(dmg * factor))))
+    if out.get('pct'):
+        out['pct'] = min(90, int(round(out['pct'] * factor)))
+    if out.get('atk_pct'):
+        out['atk_pct'] = min(120, int(round(out['atk_pct'] * factor)))
+    return out
+
+
+def describe_monster_skill(sid, level=None):
+    """怪物技能在指定等级下的说明 (用于图鉴)。"""
+    sk = MONSTER_SKILLS.get(sid)
+    if not sk:
+        return ''
+    lvl = monster_skill_level(level) if level else 1
+    if sk['type'] == 'passive':
+        values = scale_monster_passive(sid, lvl)
+        parts = [_MONSTER_PASSIVE_TEXT[k].format(v=v) for k, v in values.items()
+                 if k in _MONSTER_PASSIVE_TEXT]
+        if not parts:
+            return sk.get('desc', '')
+        return f'Lv.{lvl} ' + ', '.join(parts)
+    scaled = scale_monster_active(sid, lvl)
+    if sk.get('kind') in ('heavy', 'poison'):
+        text = f'Lv.{lvl} 造成 {int(round(scaled["mult"] * 100))}% 攻击伤害'
+        if scaled.get('dot'):
+            turns, dmg = scaled['dot']
+            text += f', 并使目标持续受伤 {turns} 回合 (每回合 {dmg})'
+        return text
+    if sk.get('kind') == 'drain':
+        return f'Lv.{lvl} 造成 {int(round(scaled["mult"] * 100))}% 攻击伤害, 永久降低目标 {scaled["pct"]}% 属性'
+    if sk.get('kind') == 'weaken':
+        return (f'Lv.{lvl} 造成 {int(round(scaled["mult"] * 100))}% 攻击伤害, '
+                f'使目标属性 -{scaled["pct"]}% ({scaled.get("turns", 3)} 回合)')
+    if sk.get('kind') == 'mana_burn':
+        return f'Lv.{lvl} 造成 {int(round(scaled["mult"] * 100))}% 攻击伤害, 燃烧目标 {scaled["pct"]}% 法力'
+    if sk.get('kind') == 'heal':
+        return f'Lv.{lvl} 回复 {scaled.get("pct", 10)}% 最大生命'
+    if sk.get('kind') == 'buff':
+        return f'Lv.{lvl} 攻击 +{scaled.get("atk_pct", 25)}% ({scaled.get("turns", 3)} 回合)'
+    return sk.get('desc', '')
 
 # ---------------- 怪物抗性档案 (针对不同职业的 Boss) ----------------
 # 字段含义见 MONSTER_SKILLS 注释
@@ -285,6 +442,23 @@ BOSS_BASE_RANGE = 1
 AGGRO_BASE = 6                # 怪物基础视野 (索敌) 距离
 AGGRO_DEPTH_STEP = 4          # 每 AGGRO_DEPTH_STEP 层视野距离 +1
 AGGRO_MAX = 14
+# 怪物命中 (抵消玩家的闪避率): 随层数缓慢提升
+MONSTER_HIT_BASE = 2
+MONSTER_HIT_DEPTH_STEP = 5
+MONSTER_HIT_MAX = 12
+BOSS_HIT_BASE = 4
+BOSS_HIT_DEPTH_STEP = 4
+
+# ---------------- 怪物智能 (走位 / 包围 / 召集 / 持续召唤) ----------------
+MELEE_SPRINT_STEPS = 2        # 近战怪物追击时每回合可移动 2 格 (加速包围)
+RANGED_KITE_DIST = 2          # 远程怪物被贴身后会后退保持至少 2 格距离
+RANGED_KITE_COOLDOWN = 3      # 远程怪物走位后需要间隔的回合数 (不能无限风筝)
+RANGED_KITE_CHANCE = 0.45     # 被贴身时选择走位后撤的概率 (其余回合原地反击)
+RALLY_COOLDOWN = 9            # 领主/首领召集同族怪物围攻的冷却回合
+SUMMON_BOSS_COOLDOWN = 6      # Boss 持续召唤小怪的冷却回合
+SUMMON_LORD_COOLDOWN = 8      # 领主持续召唤小怪的冷却回合
+SUMMON_CAP_BOSS = 4           # 单个 Boss 持续召唤的数量上限
+SUMMON_CAP_LORD = 2           # 单个领主持续召唤的数量上限
 
 # 深层怪物额外技能 (临时减益 / 永久吸取 / 法力燃烧)
 DEEP_ABILITY_MIN_DEPTH = 4
@@ -299,7 +473,8 @@ REVIVE_LORD_DEPTH = 9         # 该层起领主级怪物也会复活一次
 # 亡语: 死亡时触发
 MONSTER_DEATHRATTLES = {
     'bone_burst': {'name': '白骨爆裂', 'desc': '死亡时自爆, 对 2 格内的敌人造成 120% 攻击伤害'},
-    'acid': {'name': '酸液喷溅', 'desc': '死亡时腐蚀周围地面, 留下一片酸液 (踩到会受伤)'},
+    'acid': {'name': '酸液喷溅',
+             'desc': f'死亡时腐蚀周围地面, 留下一片酸液 (持续 {HAZARD_TURNS} 回合, 踩到会受伤, 到期自动挥发)'},
     'weaken': {'name': '临终诅咒', 'desc': '死亡时诅咒敌人: 攻击与防御 -20% (3 回合)'},
     'spawn': {'name': '临终召唤', 'desc': '死亡时召唤援军'},
 }
@@ -463,3 +638,4 @@ def pick_template(rng, depth):
     """按深度挑选普通怪物模板 (Boss 不参与)。"""
     avail = [t for t in MONSTER_TEMPLATES if t[7] <= depth <= t[7] + 2 and t[7] < MAX_DEPTH]
     return rng.choice(avail)
+

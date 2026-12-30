@@ -389,7 +389,8 @@ class SidebarLayoutTest(unittest.TestCase):
         self.assertIn('日志', frame)
         self.assertIn('深度 1/', frame)
         self.assertIn('HP', frame)
-        self.assertIn('攻 ', frame)
+        self.assertIn('攻', frame)
+        self.assertIn('命', frame)
         # 侧栏让旧日志也能看到 (上下布局只有 3 行)
         for i in range(1, 8):
             self.assertIn(f'第{i}条日志', frame)

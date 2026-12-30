@@ -103,6 +103,7 @@ class ShopStockTest(unittest.TestCase):
         g = Game(seed=5)
         p = g.player
         p.gold = 99999
+        p.strength = p.dexterity = p.intellect = 60      # 满足装备属性需求
         g._open_shop()
         ov = g.overlay
         sword = _equip_item(name='铁剑', base={'atk': 10})
@@ -147,9 +148,11 @@ class ShopStockTest(unittest.TestCase):
         g.step('q')
         gold_after_first = p.gold
 
-        # 技能栏已满时可购买新技能, 但需要选择要遗忘的旧技能 (替换面板)
-        p.skills = ['heavy_strike', 'whirlwind', 'battle_cry', 'toughness', 'bloodthirst', 'agility']
+        # 技能栏已满 (10 个) 时可购买新技能, 但需要选择要遗忘的旧技能 (替换面板)
+        p.skills = ['heavy_strike', 'whirlwind', 'battle_cry', 'toughness', 'bloodthirst',
+                    'agility', 'snipe', 'volley', 'fireball', 'frost_nova']
         p.skill_levels = {sid: 1 for sid in p.skills}
+        self.assertEqual(progression.skill_slots_used(p), MAX_SKILLS)
         g._open_shop()
         ov = g.overlay
         ov['stock'] = [{'kind': 'skill', 'sid': 'g_tough', 'name': '技能·强身健体', 'desc': '', 'price': 10}]
@@ -188,6 +191,7 @@ class ShopStockTest(unittest.TestCase):
         g = Game(seed=5)
         p = g.player
         p.gold = 99999
+        p.strength = p.dexterity = p.intellect = 60      # 满足强化后的属性需求
         epic = _equip_item(tier='epic', name='暗影之刃', base={'atk': 10})
         equip_sys.equip_item(p, epic)
         g._open_shop()
@@ -301,11 +305,32 @@ class BagAndSellTest(unittest.TestCase):
         self.assertEqual(p.potions, POTION_STACK)
         self.assertEqual(g.items, [])
 
-        g.items = [Item(p.x, p.y, 'potion', 0)]
+        # 药水已满时再捡: 不占背包, 自动折价卖出换金币
+        g.items = [Item(p.x, p.y, 'potion', 0), Item(p.x, p.y, 'mana', 0)]
+        p.mana_potions = POTION_STACK
+        gold0 = p.gold
         g._pick_up()
         self.assertEqual(p.potions, POTION_STACK)
-        self.assertEqual(len(g.items), 1)     # 满格时留在地上
-        self.assertIn('放不下', g.messages[-1][0])
+        self.assertEqual(p.mana_potions, POTION_STACK)
+        self.assertEqual(g.items, [])
+        expect = (shop_sys.potion_sell_value('potion', g.depth)
+                  + shop_sys.potion_sell_value('mana', g.depth))
+        self.assertEqual(p.gold - gold0, expect)
+        self.assertIn('卖出', g.messages[-1][0])
+
+    def test_pickup_potion_sells_when_bag_slots_full(self):
+        from game.core.entities import Item
+        g = Game(seed=5)
+        p = g.player
+        p.potions = 0
+        p.bag_items = [_equip_item(name=f'占位装备{i}') for i in range(10)]
+        g.items = [Item(p.x, p.y, 'potion', 0)]
+        gold0 = p.gold
+        g._pick_up()
+        self.assertEqual(g.items, [])
+        self.assertEqual(p.potions, 0)
+        self.assertEqual(p.gold - gold0, shop_sys.potion_sell_value('potion', g.depth))
+        self.assertIn('背包已满', g.messages[-1][0])
 
     def test_shop_blocks_potion_purchase_at_stack_limit(self):
         from game.config import POTION_STACK
@@ -326,6 +351,7 @@ class BagAndSellTest(unittest.TestCase):
         g = Game(seed=5)
         p = g.player
         p.gold = 1000
+        p.strength = p.dexterity = p.intellect = 60      # 满足装备属性需求
         old = _equip_item(tier='gold', name='铁剑', base={'atk': 10})
         new = _equip_item(tier='legendary', name='龙牙剑', base={'atk': 30})
         equip_sys.equip_item(p, old)
@@ -387,6 +413,7 @@ class BagAndSellTest(unittest.TestCase):
         from game.core.entities import Item
         g = Game(seed=5)
         p = g.player
+        p.strength = p.dexterity = p.intellect = 60      # 满足装备属性需求
         old = _equip_item(tier='gold', name='铁剑', base={'atk': 10})
         new = _equip_item(tier='epic', name='暗影之刃', base={'atk': 25})
         equip_sys.equip_item(p, old)
@@ -454,6 +481,99 @@ class BagAndSellTest(unittest.TestCase):
         self.assertFalse(p.bag_can_add_item())
         self.assertFalse(p.bag_add_item(_equip_item(name='多余')))
         self.assertEqual(p.bag_slots_used(), BAG_CAPACITY)
+
+
+class ShopVarietyTest(unittest.TestCase):
+    """商店: 商品排序 / 装备随机属性 / 价格随层数上涨 / 隐藏商品与圣阶装备 / 新药剂。"""
+
+    def test_stock_sorted_skill_potion_equipment(self):
+        order = {'skill': 0, 'skill_upgrade': 0, 'potion': 1, 'mana': 1, 'elixir': 1,
+                 'buff_potion': 1, 'hidden_potion': 1, 'equipment': 2}
+        g = Game(seed=5)
+        p = g.player
+        p.lvl = 12
+        p.cls = 'warrior'
+        p.skills = ['heavy_strike']
+        p.skill_levels = {'heavy_strike': 1}
+        rng = random.Random(3)
+        kinds_seen = set()
+        for _ in range(40):
+            stock = shop_sys.generate_stock(p, 10, rng)
+            ranks = [order[it['kind']] for it in stock]
+            self.assertEqual(ranks, sorted(ranks))
+            kinds_seen |= {it['kind'] for it in stock}
+        self.assertIn('equipment', kinds_seen)
+        self.assertIn('potion', kinds_seen)
+
+    def test_hidden_item_chance_at_most_five_percent(self):
+        from game.config import SHOP_HIDDEN_CHANCE
+        self.assertLessEqual(SHOP_HIDDEN_CHANCE, 0.05)
+        rng = random.Random(11)
+        p = Game(seed=1).player
+        p.lvl = 15
+        p.cls = 'archmage'
+        total = hidden = 0
+        for _ in range(600):
+            stock = shop_sys.generate_stock(p, 12, rng)
+            total += 1
+            if any(it.get('hidden') for it in stock):
+                hidden += 1
+        self.assertGreater(hidden, 0)
+        self.assertLessEqual(hidden / total, 0.09)   # 5% 概率 (含抽样误差)
+
+    def test_hidden_holy_equipment_outclasses_god_tier(self):
+        from game.data.equipment import FORGE_BASE_COST, TIERS
+        holy, god = TIERS['holy'], TIERS['god']
+        self.assertGreater(holy['power'], god['power'])
+        self.assertGreater(holy['max_level'], god['max_level'])
+        self.assertGreater(holy['affixes'], god['affixes'])
+        self.assertGreater(FORGE_BASE_COST['holy'], FORGE_BASE_COST['god'])
+        rng = random.Random(5)
+        item = equip_sys.generate_equipment(rng, 20, tier='holy')
+        self.assertEqual(item['tier'], 'holy')
+        self.assertGreater(item['max_level'], god['max_level'])
+        self.assertTrue(equip_sys.can_forge(item))
+
+    def test_equipment_stats_are_randomized(self):
+        rng = random.Random(2)
+        items = [equip_sys.generate_equipment(rng, 10, tier='epic', slot='weapon')
+                 for _ in range(8)]
+        mods = {tuple(sorted(it['mods'].items())) for it in items}
+        self.assertGreater(len(mods), 1)
+
+    def test_equipment_price_grows_with_depth(self):
+        rng = random.Random(4)
+        item = equip_sys.generate_equipment(rng, 10, tier='god', slot='weapon')
+        p2, p8, p23 = (equip_sys.price_of(item, d) for d in (2, 8, 23))
+        self.assertGreater(p8, p2)          # 每层都更贵
+        self.assertGreater(p23, p8 * 2)     # 深层明显更贵 (金币始终有用)
+
+    def test_shop_sells_buff_potion_and_tiered_elixirs(self):
+        from game.data.shop import BUFF_POTIONS, CONSUMABLES
+        g = Game(seed=5)
+        p = g.player
+        p.gold = 99999
+        g._open_shop()
+        ov = g.overlay
+        buff = shop_sys.consumable_item('potion_dodge', 5)
+        elixir = shop_sys.consumable_item('elixir_low_strength', 5)
+        self.assertEqual(buff['kind'], 'buff_potion')
+        self.assertEqual(elixir['kind'], 'elixir')
+        ov['stock'] = [buff, elixir]
+        g.step('1')                                     # 买增益药剂 → 进背包
+        self.assertEqual(p.bag_count('potion_dodge'), 1)
+        str0 = p.strength
+        g.step('2')                                     # 买属性药剂 → 永久提升属性
+        self.assertEqual(p.strength, str0 + elixir['value'])
+        g.step('q')
+        # 使用增益药剂 (g 键): 获得持续 POTION_BUFF_TURNS 回合的状态
+        g.monsters = []
+        p.hp = p.max_hp
+        g.step('g')
+        self.assertEqual(p.bag_count('potion_dodge'), 0)
+        self.assertEqual(p.mod('dodge'), BUFF_POTIONS['potion_dodge']['mods']['dodge'])
+        self.assertEqual(p.buffs[0]['turns'], BUFF_POTIONS['potion_dodge']['turns'])
+        self.assertEqual(CONSUMABLES['potion_dodge']['name'], '闪避药剂')
 
 
 if __name__ == '__main__':

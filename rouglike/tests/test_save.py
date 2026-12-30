@@ -77,6 +77,31 @@ class SaveLoadTest(unittest.TestCase):
         # 视野在读取后重建
         self.assertIn((lp.x, lp.y), loaded.visible)
 
+    def test_save_keeps_hazard_timers(self):
+        from game.config import HAZARD
+        g = self._play_some(seed=4)
+        p = g.player
+        g.grid[p.y][p.x + 1] = HAZARD
+        g.hazards[(p.x + 1, p.y)] = 7
+        self.assertTrue(save.save_game(g, self.path))
+        loaded = save.load_game(self.path)
+        self.assertEqual(loaded.hazards, {(p.x + 1, p.y): 7})
+
+    def test_legacy_save_without_hazards_field_still_limits_acid(self):
+        import json
+        from game.config import HAZARD, HAZARD_TURNS
+        g = self._play_some(seed=4)
+        p = g.player
+        g.grid[p.y][p.x + 1] = HAZARD
+        self.assertTrue(save.save_game(g, self.path))
+        with open(self.path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        data.pop('hazards')
+        with open(self.path, 'w', encoding='utf-8') as f:
+            json.dump(data, f)
+        loaded = save.load_game(self.path)
+        self.assertEqual(loaded.hazards, {(p.x + 1, p.y): HAZARD_TURNS})
+
     def test_loaded_game_continues_identically(self):
         g1 = self._play_some(seed=7)
         save.save_game(g1, self.path)

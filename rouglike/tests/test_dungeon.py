@@ -144,7 +144,12 @@ class DungeonTest(unittest.TestCase):
         spider = next(t for t in MONSTER_TEMPLATES if t[0] == '巨型蜘蛛')
         m = make_monster(rng, spider, 3, 0, 0)
         self.assertTrue(any(a['id'] == 'venom_bite' for a in m.abilities))
-        self.assertEqual(m.crit, MONSTER_SKILLS['spider_sense']['crit'])
+        from game.data.monsters import monster_skill_level, scale_monster_passive
+        self.assertEqual(m.skill_level, monster_skill_level(3))
+        # 被动技能数值按怪物技能等级 (Lv.1~Lv.30) 缩放, 不再固定为 Lv.1 基础值
+        expected_crit = scale_monster_passive('spider_sense', m.skill_level)['crit']
+        self.assertEqual(m.crit, expected_crit)
+        self.assertGreater(m.crit, MONSTER_SKILLS['spider_sense']['crit'])
         self.assertEqual(m.species_skill, 'venom_bite')
         self.assertEqual(m.race_skill, 'spider_sense')
         self.assertEqual(m.drop_skill, 'race_spider')

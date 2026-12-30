@@ -338,7 +338,7 @@ class MonsterVarietyTest(unittest.TestCase):
         self.assertEqual(p.atk, atk0)
 
     def test_deathrattle_acid_creates_hazard_tiles(self):
-        from game.config import HAZARD
+        from game.config import HAZARD, HAZARD_TURNS
         g = Game(seed=2)
         _open_arena(g)
         m = Monster(g.player.x + 1, g.player.y, '酸液蜘蛛', 'x', 'white', 10, 10, 1, 0, 10,
@@ -348,6 +348,17 @@ class MonsterVarietyTest(unittest.TestCase):
         g._on_monster_killed(m)
         hazards = sum(1 for row in g.grid for tile in row if tile == HAZARD)
         self.assertGreater(hazards, 0)
+        # 环境地形有时限: 每格记录倒计时, 到期后自动恢复为普通地面
+        self.assertEqual(len(g.hazards), hazards)
+        self.assertTrue(all(turns == HAZARD_TURNS for turns in g.hazards.values()))
+        g.monsters = []
+        for _ in range(HAZARD_TURNS - 1):
+            g._end_player_turn()
+        self.assertTrue(g.hazards)
+        g._end_player_turn()
+        self.assertEqual(g.hazards, {})
+        self.assertEqual(sum(1 for row in g.grid for tile in row if tile == HAZARD), 0)
+        self.assertIn('挥发', g.messages[-1][0])
 
     def test_deathrattle_bone_burst_damages_nearby_player(self):
         g = Game(seed=2)
@@ -406,10 +417,12 @@ class MonsterVarietyTest(unittest.TestCase):
         _open_arena(g)
         p = g.player
         g.grid[p.y][p.x + 1] = HAZARD
+        g.hazards[(p.x + 1, p.y)] = 5
         hp0 = p.hp
         g.step('d')
         self.assertLess(p.hp, hp0)
         self.assertEqual(g.grid[p.y][p.x], FLOOR)
+        self.assertNotIn((p.x, p.y), g.hazards)      # 踩掉后不再参与倒计时
 
     def test_monsters_get_traits_at_depth(self):
         from game.data.monsters import RANGE_DEPTH_STEP
@@ -423,10 +436,243 @@ class MonsterVarietyTest(unittest.TestCase):
     def test_bestiary_records_traits(self):
         g = Game(seed=2)
         m = Monster(5, 5, '测试怪', 't', 'white', 50, 50, 5, 0, 10, base_name='测试怪',
-                    attack_range=3, revives=1, deathrattle='acid')
+                    attack_range=3, revives=1, deathrattle='acid', skill_level=12)
         g._record_bestiary(m)
         types = [sk['type'] for sk in g.player.bestiary['测试怪']['skills']]
-        self.assertEqual(types.count('特性'), 3)
+        # 技能等级 + 攻击距离 + 多条命 + 亡语
+        self.assertEqual(types.count('特性'), 4)
+        traits = {sk['name']: sk['desc'] for sk in g.player.bestiary['测试怪']['skills']}
+        self.assertIn('Lv.12', traits['技能等级'])
+        self.assertIn('Lv.10增强', traits['技能等级'])
+
+
+class MonsterSkillLevelTest(unittest.TestCase):
+    """怪物技能等级 Lv.1~Lv.30: 被动随等级成长, 每 10 级一层额外增强。"""
+
+    def test_passive_scales_with_skill_level_and_enhances_every_10_levels(self):
+        from game.data.monsters import (describe_monster_skill, monster_skill_enhancements,
+                                        scale_monster_passive)
+        # 例: 物理抗性 Lv.1 为 4%, Lv.25 为 28% (每级 +25% 基础值)
+        self.assertEqual(scale_monster_passive('physical_ward', 1)['phys_res'], 4)
+        self.assertEqual(scale_monster_passive('physical_ward', 25)['phys_res'], 28)
+        self.assertEqual(monster_skill_enhancements(9)[0], {})
+        self.assertEqual(monster_skill_enhancements(10)[0].get('crit_res'), 10)
+        enh20 = monster_skill_enhancements(20)[0]
+        self.assertEqual((enh20.get('crit_res'), enh20.get('skill_res')), (10, 20))
+        self.assertEqual(monster_skill_enhancements(30)[0].get('dmg_reduce'), 10)
+        desc = describe_monster_skill('physical_ward', 25)
+        self.assertIn('Lv.25', desc)
+        self.assertIn('28%', desc)
+
+    def test_deep_monsters_gain_skill_level_and_enhancements(self):
+        rng = random.Random(4)
+        tpl = TEMPLATE_BY_NAME['巨型蜘蛛']
+        m = make_monster(rng, tpl, 12, 0, 0)
+        self.assertEqual(m.skill_level, 12)
+        self.assertGreaterEqual(m.crit_res, 10)      # Lv10 增强: 暴击伤害额外 -10%
+        m20 = make_monster(rng, tpl, 20, 0, 0)
+        self.assertGreaterEqual(m20.skill_res, 20)   # Lv20 增强: 技能伤害额外 -20%
+        m30 = make_monster(rng, tpl, 30, 0, 0)
+        self.assertGreaterEqual(m30.skill_res, 20)
+        self.assertGreater(m30.dmg_reduce, m20.dmg_reduce - 1)
+
+    def test_skill_res_weakens_player_skill_damage_only(self):
+        from game.core.entities import Monster as _M
+        g = Game(seed=3)
+        _open_arena(g)
+        p = g.player
+        m = _M(p.x + 1, p.y, '木桩', 'o', 'yellow', 10 ** 7, 10 ** 7, 0, 0, 1, skill_res=50)
+        g.monsters = [m]
+        g.rng = random.Random(2)
+        skill = sum(g._strike_monster(m, mult=1.0, skill=True)[0] for _ in range(30))
+        g.rng = random.Random(2)
+        basic = sum(g._strike_monster(m, mult=1.0)[0] for _ in range(30))
+        self.assertLess(skill, basic * 0.7)
+
+
+class MonsterAiTest(unittest.TestCase):
+    """怪物智能: 远程走位 / 近战加速包围 / 领主召集 / Boss 持续召唤 / 死因。"""
+
+    def test_ranged_monster_kites_away_when_adjacent(self):
+        from game.data.monsters import RANGED_KITE_DIST
+        kited = False
+        for seed in range(40):
+            g = Game(seed=seed)
+            _open_arena(g)
+            p = g.player
+            m = Monster(p.x + 1, p.y, '远程怪', 'a', 'yellow', 500, 500, 5, 0, 10, aggro=True,
+                        attack_range=2)
+            g.monsters = [m]
+            hp0 = p.hp
+            g.monster_turn()
+            if p.hp == hp0 and max(abs(m.x - p.x), abs(m.y - p.y)) >= RANGED_KITE_DIST:
+                self.assertGreater(m.kite_cd, 0)
+                kited = True
+                break
+        self.assertTrue(kited, '远程怪物被贴身时应走位后撤 (并消耗本回合)')
+
+    def test_melee_sprints_when_ally_engaged_but_not_when_alone(self):
+        g = Game(seed=3)
+        _open_arena(g)
+        p = g.player
+        ally = Monster(p.x + 1, p.y, '近战甲', 'o', 'yellow', 500, 500, 5, 0, 10, aggro=True)
+        far = Monster(p.x + 4, p.y, '近战乙', 'o', 'yellow', 500, 500, 5, 0, 10, aggro=True)
+        g.monsters = [ally, far]
+        p.mods['hp'] = 5000
+        p.hp = p.max_hp
+        g.monster_turn()
+        self.assertLessEqual(max(abs(far.x - p.x), abs(far.y - p.y)), 2)   # 冲刺 2 格包围
+
+        g2 = Game(seed=3)
+        _open_arena(g2)
+        p2 = g2.player
+        lone = Monster(p2.x + 4, p2.y, '独行近战', 'o', 'yellow', 500, 500, 5, 0, 10, aggro=True)
+        g2.monsters = [lone]
+        g2.monster_turn()
+        self.assertEqual(max(abs(lone.x - p2.x), abs(lone.y - p2.y)), 3)   # 无人缠斗时正常 1 格
+
+    def test_lord_rallies_same_species_allies(self):
+        g = Game(seed=3)
+        _open_arena(g)
+        p = g.player
+        p.mods['hp'] = 5000
+        p.hp = p.max_hp
+        lord = Monster(p.x + 2, p.y, '领主兽人', 'O', 'red', 900, 900, 5, 0, 10, aggro=True,
+                       grade='lord', base_name='兽人')
+        ally = Monster(p.x + 5, p.y + 2, '兽人', 'o', 'yellow', 500, 500, 5, 0, 10,
+                       base_name='兽人', aggro=False)
+        other = Monster(p.x + 5, p.y - 2, '哥布林', 'g', 'green', 500, 500, 5, 0, 10,
+                        base_name='哥布林', aggro=False)
+        g.monsters = [lord, ally, other]
+        g.monster_turn()
+        self.assertTrue(ally.aggro)              # 同族被召集
+        self.assertGreater(ally.rallied, 0)
+        self.assertEqual(other.rallied, 0)       # 不同种族不会被召集
+        self.assertIn('召集', ''.join(t for t, _c in g.messages))
+
+    def test_boss_periodically_summons_with_cap(self):
+        from game.data.monsters import SUMMON_CAP_BOSS
+        g = Game(seed=3)
+        _open_arena(g)
+        p = g.player
+        p.mods['hp'] = 5000
+        p.hp = p.max_hp
+        boss = Monster(p.x + 2, p.y, '测试首领', 'B', 'red', 900, 900, 5, 0, 10, aggro=True,
+                       grade='lord', kind='midboss', base_name='测试首领')
+        g.monsters = [boss]
+        for _ in range(40):
+            if g.status != 'running':
+                break
+            boss.summon_cd = 0
+            boss.hp = boss.max_hp
+            g.monster_turn()
+        summons = [m for m in g.monsters if m is not boss]
+        self.assertGreater(len(summons), 0)
+        self.assertLessEqual(boss.summoned, SUMMON_CAP_BOSS)
+        self.assertEqual(len(summons), boss.summoned)
+        self.assertTrue(all(m.aggro for m in summons))
+
+
+class DeepDropTest(unittest.TestCase):
+    """掉落随层数线性成长; 深层头领及以上不再掉红蓝药水, 改掉属性/增益药剂或装备。"""
+
+    def test_drop_rates_grow_linearly_with_depth(self):
+        from game.data.monsters import drop_rates
+        for grade in ('head', 'lord'):
+            r3, r8, r20 = (drop_rates(grade, d) for d in (3, 8, 20))
+            self.assertLess(r3['equipment'], r8['equipment'])
+            self.assertLess(r8['equipment'], r20['equipment'])
+            self.assertLess(r3['consumable'], r20['consumable'])
+            self.assertLess(r3['skill'], r20['skill'])
+        self.assertEqual(drop_rates('normal', 10), {'equipment': 0.0, 'consumable': 0.0, 'skill': 0.0})
+        self.assertEqual(drop_rates('elite', 10), {'equipment': 0.0, 'consumable': 0.0, 'skill': 0.0})
+
+    def test_high_depth_drops_no_heal_or_mana_potions(self):
+        from game.data.shop import BUFF_POTIONS, ELIXIR_BY_ID
+        rng = random.Random(0)
+        g = Game(seed=21)
+        g.depth = 12
+        tpl = TEMPLATE_BY_NAME['哥布林']
+        kinds, cids = set(), set()
+        for _ in range(500):
+            m = make_monster(rng, tpl, 12, 15, 10, 'head')
+            g.items = []
+            g._roll_drops(m)
+            for it in g.items:
+                if it.kind == 'equip':
+                    continue
+                kinds.add(it.kind)
+                cids.add((it.payload or {}).get('cid') or it.kind)
+        self.assertNotIn('potion', kinds)
+        self.assertNotIn('mana', kinds)
+        self.assertIn('elixir', kinds)
+        self.assertIn('buff_potion', kinds)
+        self.assertTrue(any(cid in ELIXIR_BY_ID for cid in cids))
+        self.assertTrue(any(cid in BUFF_POTIONS for cid in cids))
+
+    def test_shallow_depth_still_drops_heal_potions(self):
+        from game.data.shop import drop_consumable_id
+        rng = random.Random(1)
+        cids = {drop_consumable_id(rng, 3) for _ in range(60)}
+        self.assertTrue(cids <= {'potion', 'mana'})
+        self.assertIn('potion', cids)
+
+    def test_pickup_elixir_buff_and_hidden_potions(self):
+        from game.core.entities import Item
+        from game.data.shop import ELIXIR_BY_ID, HIDDEN_POTIONS
+        from game.systems import shop as shop_sys
+        g = Game(seed=5)
+        p = g.player
+        elixir = ELIXIR_BY_ID['elixir_high_strength']
+        str0 = p.strength
+        g.items = [Item(p.x, p.y, 'elixir', 0,
+                        payload=shop_sys.drop_consumable_item(elixir['id'], 12))]
+        g._pick_up()
+        self.assertEqual(p.strength, str0 + elixir['value'])
+        hp0 = p.max_hp
+        str1 = p.strength
+        g.items = [Item(p.x, p.y, 'hidden_potion', 0,
+                        payload=shop_sys.drop_consumable_item('potion_divine', 12))]
+        g._pick_up()
+        stats = HIDDEN_POTIONS['potion_divine']['stats']
+        self.assertEqual(p.strength, str1 + stats['strength'])
+        self.assertGreaterEqual(p.max_hp, hp0 + stats['hp'])
+        g.items = [Item(p.x, p.y, 'buff_potion', 0,
+                        payload=shop_sys.drop_consumable_item('potion_crit', 12))]
+        g._pick_up()
+        self.assertEqual(p.bag_count('potion_crit'), 1)
+
+    def test_new_drop_items_render_on_map(self):
+        from game.core.entities import Item as _Item
+        from game.ui import render, terminal
+        terminal._COLOR = False
+        g = Game(seed=5)
+        _open_arena(g)
+        p = g.player
+        g.items = [
+            _Item(p.x + 1, p.y, 'elixir', 0,
+                  payload={'cid': 'elixir_low_strength', 'name': '低级力量药剂'}),
+            _Item(p.x, p.y + 1, 'buff_potion', 0, payload={'cid': 'potion_dodge'}),
+        ]
+        g.update_fov()
+        frame = render.render_screen(g)
+        self.assertIn('!', frame)
+
+
+class DeathCauseTest(unittest.TestCase):
+    def test_death_cause_recorded_and_shown_on_death_screen(self):
+        from game.ui import render, terminal
+        from game.ui.text import strip_ansi
+        g = Game(seed=2)
+        _open_arena(g)
+        g.player.hp = 0
+        g._handle_player_death('精英兽人 的【重击】')
+        self.assertEqual(g.status, 'dead')
+        self.assertEqual(g.death_cause, '精英兽人 的【重击】')
+        terminal._COLOR = False
+        frame = strip_ansi(render.render_screen(g, end='dead'))
+        self.assertIn('死因', frame)
+        self.assertIn('精英兽人 的【重击】', frame)
 
 
 if __name__ == '__main__':

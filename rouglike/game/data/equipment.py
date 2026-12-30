@@ -32,6 +32,8 @@ QUALITY_INDEX = {q[0]: i for i, q in enumerate(QUALITIES)}
 QUALITY_INFO = {q[0]: {'name': q[1], 'color': q[2], 'mult': q[3], 'price_mult': q[4]} for q in QUALITIES}
 
 # 等阶: qmin/qmax 为可出现的品质下标区间; affixes 为附加词缀条数; max_level 为铸造升级上限
+# 圣阶 (holy) 为隐藏等阶: 不在常规掉落/商店池中, 仅通过商店隐藏商品 (≤5%) 或极少数隐藏掉落出现,
+# 属性与可锻造层数都高于神器
 TIERS = {
     'silver': {'name': '白银', 'color': 'white', 'qmin': 0, 'qmax': 2, 'affixes': 1, 'power': 1.15,
                'max_level': 0, 'price': 28},
@@ -43,11 +45,13 @@ TIERS = {
                   'max_level': 3, 'price': 420},
     'god': {'name': '神器', 'color': 'bright_red', 'qmin': 2, 'qmax': 4, 'affixes': 5, 'power': 5.0,
             'max_level': 5, 'price': 850},
+    'holy': {'name': '圣阶', 'color': 'bright_cyan', 'qmin': 3, 'qmax': 4, 'affixes': 6, 'power': 6.6,
+             'max_level': 7, 'price': 1800},
 }
 
-# 铸造升级 (史诗/传说/神器可升级, 每级属性 +25%)
+# 铸造升级 (史诗 +1 / 传说 +3 / 神器 +5 / 圣阶 +7, 每级属性 +25%)
 FORGE_LEVEL_BONUS = 0.25
-FORGE_BASE_COST = {'epic': 110, 'legendary': 200, 'god': 380}
+FORGE_BASE_COST = {'epic': 110, 'legendary': 200, 'god': 380, 'holy': 650}
 
 # 各部位主属性 (白银·普通 基准值, 实际数值 = 基准 × 等阶强度 × 品质倍率 × 强化倍率)
 SLOT_MAIN_STATS = {
@@ -63,13 +67,16 @@ SLOT_MAIN_STATS = {
 # 回血/回蓝类词缀 (hp_regen / mp_regen / lifesteal_* / mp_on_kill_pct) 数值为调整前的 0.2 倍左右
 REGEN_SCALE = 0.2
 AFFIX_POOL = {
-    'atk': 1, 'df': 1, 'hp_pct': 3, 'max_mp': 5, 'crit': 3, 'crit_mult': 8,
+    'atk': 1, 'df': 1, 'hp_pct': 3, 'max_mp': 5, 'crit': 3, 'crit_mult': 6,
     'dodge': 2, 'dmg_reduce': 3, 'spell_pct': 4, 'lifesteal_kill': 3 * REGEN_SCALE,
     'mp_regen': 1 * REGEN_SCALE, 'atk_pct': 3, 'thorns': 5, 'execute': 8,
     'hp_regen': 1 * REGEN_SCALE, 'lifesteal_hit': 2 * REGEN_SCALE, 'mana_shield': 3,
-    # 属性词缀 (力量/敏捷/智力, 生成时再乘以 ATTR_AFFIX_SCALE) 与 法伤 / 技能暴击
-    'strength': 1, 'dexterity': 1, 'intellect': 1, 'magic': 1, 'skill_crit': 2,
+    # 属性词缀 (力量/敏捷/智力, 生成时再乘以 ATTR_AFFIX_SCALE) 与 法伤 / 技能暴击 / 命中
+    'strength': 1, 'dexterity': 1, 'intellect': 1, 'magic': 1, 'skill_crit': 2, 'hit': 2,
 }
+# 装备属性随机浮动: 每次生成时整体强度与单条词缀都有随机浮动 (同一件装备不再固定)
+ITEM_ROLL_RANGE = (0.86, 1.14)       # 整体属性浮动
+AFFIX_ROLL_RANGE = (0.85, 1.2)       # 单条词缀浮动
 # 属性词缀的缩放系数 (属性是强数值, 只取一半)
 ATTR_AFFIX_SCALE = 0.5
 ATTR_MOD_KEYS = ('strength', 'dexterity', 'intellect')
@@ -77,47 +84,106 @@ ATTR_MOD_KEYS = ('strength', 'dexterity', 'intellect')
 # 只按等阶/品质倍率的很小一部分线性增长, 否则高层神器会把百分比堆到几百 %
 PCT_AFFIX_GROWTH = 0.13
 
-# 各等阶/部位可出现的装备名称 (同名唯一)
+# ---------------- 装备属性需求 ----------------
+# 越高等阶/品质/铸造等级的装备对主属性要求越高; 不同种类的武器要求不同的属性
+TIER_REQ = {'silver': 3, 'gold': 6, 'epic': 10, 'legendary': 15, 'god': 22, 'holy': 30}
+QUALITY_REQ_BONUS = {'common': 0, 'fine': 1, 'excellent': 2, 'perfect': 3, 'transcendent': 5}
+FORGE_REQ_PER_LEVEL = 1
+# 非武器装备: 防具偏力量/敏捷, 饰品偏智力
+SLOT_REQ_ATTR = {
+    'helmet': 'strength', 'armor': 'strength',
+    'pants': 'dexterity', 'shoes': 'dexterity',
+    'accessory': 'intellect',
+}
+# 武器: 按名称关键字决定要求的属性 (法杖类→智力, 匕首/刃/镰刀→敏捷, 剑/斧/锤→力量)
+WEAPON_ATTR_RULES = [
+    (('法杖', '权杖', '短杖'), 'intellect'),
+    (('匕首', '之刃', '镰刀'), 'dexterity'),
+    (('剑', '斧', '锤', '刀'), 'strength'),
+]
+# 少数名称与默认规则冲突时的显式覆盖 (套装武器 / 圣阶武器等)
+WEAPON_NAME_ATTR = {
+    '炎龙之刃': 'strength', '磐石战锤': 'strength',
+    '疾风之刃': 'dexterity', '夜影之刃': 'dexterity',
+    '奥术法杖': 'intellect',
+    '圣光之剑': 'strength', '圣裁之刃': 'strength', '圣域战锤': 'strength',
+    '圣言法杖': 'intellect', '创世权杖': 'intellect', '圣祈匕首': 'dexterity',
+}
+
+
+def req_attr_for(slot, name):
+    """该装备要求的主属性种类 (武器按武器种类, 防具/饰品按部位)。"""
+    if slot == 'weapon':
+        if name in WEAPON_NAME_ATTR:
+            return WEAPON_NAME_ATTR[name]
+        for keys, attr in WEAPON_ATTR_RULES:
+            if any(k in name for k in keys):
+                return attr
+        return 'strength'
+    return SLOT_REQ_ATTR.get(slot, 'strength')
+
+
+def req_value(tier, quality, level=0):
+    """属性需求数值: 等阶 + 品质加成 + 每级铸造 +1。"""
+    return TIER_REQ.get(tier, 3) + QUALITY_REQ_BONUS.get(quality, 0) + FORGE_REQ_PER_LEVEL * level
+
+# 商店价格随层数上涨 (前中期平缓, 深层快速上涨, 让高层金币始终有用途):
+#   装备价 = 基础价 × (1 + PRICE_DEPTH_RATE × (层数 - PRICE_DEPTH_START)²) + PRICE_DEPTH_FLAT × 层数
+# 例: 10 层约 1.05 倍, 15 层约 1.6 倍, 20 层约 2.4 倍, 23 层约 3.2 倍, 30 层约 5.8 倍
+PRICE_DEPTH_START = 8
+PRICE_DEPTH_RATE = 0.012
+PRICE_DEPTH_FLAT = 4
+
+# 各等阶/部位可出现的装备名称 (同名唯一; 名称越多, 商店/掉落的装备种类越丰富)
 EQUIP_NAMES = {
     'silver': {
-        'weapon': ['铁剑', '匕首', '短杖'],
-        'helmet': ['皮帽', '铁盔'],
-        'armor': ['布衣', '皮甲'],
-        'pants': ['布裤', '皮护腿'],
-        'shoes': ['草鞋', '皮靴'],
-        'accessory': ['铜戒', '木项链'],
+        'weapon': ['铁剑', '匕首', '短杖', '木杖', '短刀', '铁锄'],
+        'helmet': ['皮帽', '铁盔', '布头巾'],
+        'armor': ['布衣', '皮甲', '麻布长袍'],
+        'pants': ['布裤', '皮护腿', '麻布短裤'],
+        'shoes': ['草鞋', '皮靴', '布鞋'],
+        'accessory': ['铜戒', '木项链', '石坠'],
     },
     'gold': {
-        'weapon': ['精钢剑', '锋利战斧', '符文法杖'],
-        'helmet': ['精钢头盔', '猎手兜帽'],
-        'armor': ['锁子甲', '硬皮甲'],
-        'pants': ['铁护腿', '猎人长裤'],
-        'shoes': ['铁靴', '轻便皮靴'],
-        'accessory': ['银戒', '翡翠项链'],
+        'weapon': ['精钢剑', '锋利战斧', '符文法杖', '象牙短杖', '淬毒匕首', '骑士长刀'],
+        'helmet': ['精钢头盔', '猎手兜帽', '铁面盔'],
+        'armor': ['锁子甲', '硬皮甲', '鳞片胸甲'],
+        'pants': ['铁护腿', '猎人长裤', '锁甲护腿'],
+        'shoes': ['铁靴', '轻便皮靴', '旅者长靴'],
+        'accessory': ['银戒', '翡翠项链', '琥珀吊坠'],
     },
     'epic': {
-        'weapon': ['暗影之刃', '雷霆战锤', '咒术权杖'],
-        'helmet': ['暗影头冠', '秘银头盔'],
-        'armor': ['暗影斗篷', '秘银胸甲'],
-        'pants': ['暗影绑腿', '秘银护腿'],
-        'shoes': ['暗影之靴', '秘银战靴'],
-        'accessory': ['暗影吊坠', '秘银戒指'],
+        'weapon': ['暗影之刃', '雷霆战锤', '咒术权杖', '寒霜短杖', '幽影匕首', '裂地战斧'],
+        'helmet': ['暗影头冠', '秘银头盔', '巫师尖帽'],
+        'armor': ['暗影斗篷', '秘银胸甲', '符文长袍'],
+        'pants': ['暗影绑腿', '秘银护腿', '法术长裤'],
+        'shoes': ['暗影之靴', '秘银战靴', '风语便鞋'],
+        'accessory': ['暗影吊坠', '秘银戒指', '星辰项链'],
     },
     'legendary': {
-        'weapon': ['龙牙剑', '死神镰刀', '天陨法杖'],
-        'helmet': ['龙鳞头盔', '王者之冠'],
-        'armor': ['龙鳞甲', '不朽战甲'],
-        'pants': ['龙鳞护腿', '王者护腿'],
-        'shoes': ['龙鳞战靴', '疾风之靴'],
-        'accessory': ['龙眼吊坠', '王者之戒'],
+        'weapon': ['龙牙剑', '死神镰刀', '天陨法杖', '苍穹权杖', '炎狱战斧', '裂空匕首'],
+        'helmet': ['龙鳞头盔', '王者之冠', '圣殿头冠'],
+        'armor': ['龙鳞甲', '不朽战甲', '龙纹长袍'],
+        'pants': ['龙鳞护腿', '王者护腿', '圣殿护腿'],
+        'shoes': ['龙鳞战靴', '疾风之靴', '王者之靴'],
+        'accessory': ['龙眼吊坠', '王者之戒', '圣龙勋章'],
     },
     'god': {
-        'weapon': ['永恒之剑', '混沌之刃', '创世法杖'],
-        'helmet': ['众神之冠', '永恒头冠'],
-        'armor': ['神圣战袍', '创世铠甲'],
-        'pants': ['永恒护腿', '创世战裙'],
-        'shoes': ['虚空之靴', '神行战靴'],
-        'accessory': ['命运之环', '神格项链'],
+        'weapon': ['永恒之剑', '混沌之刃', '创世法杖', '审判战锤', '湮灭法杖', '弑神匕首'],
+        'helmet': ['众神之冠', '永恒头冠', '创世面具'],
+        'armor': ['神圣战袍', '创世铠甲', '永恒法袍'],
+        'pants': ['永恒护腿', '创世战裙', '神圣护腿'],
+        'shoes': ['虚空之靴', '神行战靴', '创世之靴'],
+        'accessory': ['命运之环', '神格项链', '永恒印记'],
+    },
+    # 圣阶 (隐藏等阶): 不在常规商店/掉落池中
+    'holy': {
+        'weapon': ['圣光之剑', '圣裁之刃', '圣言法杖', '创世权杖', '圣域战锤', '圣祈匕首'],
+        'helmet': ['圣光王冠', '圣域头冠'],
+        'armor': ['圣光战甲', '天启圣袍'],
+        'pants': ['圣光护腿', '圣域战裙'],
+        'shoes': ['圣光战靴', '天行圣履'],
+        'accessory': ['圣光圣徽', '永恒圣契'],
     },
 }
 
@@ -132,7 +198,7 @@ SETS = {
         'pieces': {'weapon': '炎龙之刃', 'helmet': '炎龙战盔', 'armor': '炎龙胸甲',
                    'pants': '炎龙护腿', 'shoes': '炎龙战靴'},
         'bonus2': {'atk_pct': 8},
-        'bonus4': {'crit_mult': 25, 'crit': 5},
+        'bonus4': {'crit_mult': 16, 'crit': 4},
         'bonus5': {'burn_chance': 35},
         'effect5': '攻击附带灼烧: 35% 概率点燃目标 3 回合 (每回合 15% 攻击力)',
     },
@@ -150,7 +216,7 @@ SETS = {
         'pieces': {'weapon': '疾风之刃', 'helmet': '疾风兜帽', 'armor': '疾风轻甲',
                    'pants': '疾风长裤', 'shoes': '疾风战靴'},
         'bonus2': {'dodge': 8},
-        'bonus4': {'atk_pct': 10, 'crit': 5},
+        'bonus4': {'atk_pct': 10, 'crit': 4},
         'bonus5': {'combo_chance': 30},
         'effect5': '连击: 30% 概率追加一次 50% 伤害的攻击',
     },
@@ -167,7 +233,7 @@ SETS = {
         'name': '夜影', 'color': 'bright_magenta',
         'pieces': {'weapon': '夜影之刃', 'helmet': '夜影面具', 'armor': '夜影斗篷',
                    'pants': '夜影护腿', 'shoes': '夜影之靴'},
-        'bonus2': {'crit': 8, 'lifesteal_hit': 3 * REGEN_SCALE},
+        'bonus2': {'crit': 6, 'lifesteal_hit': 3 * REGEN_SCALE},
         'bonus4': {'dodge': 10, 'execute': 20},
         'bonus5': {'revive_once': 1},
         'effect5': '暗影不灭: 每层首次受到致命伤害时复活并回复 30% 生命',

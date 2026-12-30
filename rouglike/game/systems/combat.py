@@ -6,8 +6,11 @@
     magic    法术: 受目标魔法抗性 (magic_res)、元素抗性 (elem_res, 仅元素法术)、
                    魔法折射 (magic_refract) 影响; 伤害基数来自法伤
     true     真实: 无视防御与一切抗性/折射
-暴击: 暴击伤害 (150% + 暴伤加成) 会被目标的暴击伤害减免 (crit_res) 削减。
+暴击: 暴击伤害 (150% + 暴伤加成) 会被目标的暴击伤害减免 (crit_res) 削减;
+      暴击率上限 CRIT_CHANCE_CAP (60%), 技能暴击加成只有普通攻击的一半 (由调用方传入)。
 """
+
+from ..config import CRIT_CHANCE_CAP
 
 
 def roll_dodge(dodge_pct, rng):
@@ -17,21 +20,23 @@ def roll_dodge(dodge_pct, rng):
 
 def roll_hit(attack, target_df, rng, mult=1.0, bonus=0.0, dmg_type='physical',
              resist=0, elem_res=0, elemental=False, refract=0, distance=1,
-             execute=0, target_low=False, crit=0, crit_mult=0, crit_res=0):
+             execute=0, target_low=False, crit=0, crit_mult=0, crit_res=0, armor_pen=0):
     """单次伤害结算 (玩家 → 怪物), 返回 (伤害, 是否暴击)。
 
     distance 为玩家与目标的距离 (格); 折射只在 distance > 1 时生效。
+    armor_pen 为护甲穿透 (%): 按比例无视目标防御 (上限 90%)。
     """
     base = attack * mult + bonus
     if execute > 0 and target_low:
         base *= 1 + execute / 100
-    is_crit = rng.randint(1, 100) <= min(80, crit) if crit > 0 else False
+    is_crit = rng.randint(1, 100) <= min(CRIT_CHANCE_CAP, crit) if crit > 0 else False
     if is_crit:
         extra = (50 + crit_mult) * (100 - min(80, crit_res)) / 100
         base *= 1 + extra / 100
     dmg = int(base * (0.9 + rng.random() * 0.2))
     if dmg_type != 'true':
-        dmg = max(1, dmg - target_df)
+        eff_df = target_df * (100 - min(90, armor_pen)) / 100 if armor_pen else target_df
+        dmg = max(1, dmg - int(eff_df))
         pct = min(90, resist)
         if elemental:
             pct = min(90, pct + elem_res)

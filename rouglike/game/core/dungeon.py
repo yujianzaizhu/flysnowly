@@ -15,23 +15,24 @@
 from dataclasses import dataclass, field
 
 from ..config import MAP_W, MAP_H, MAX_DEPTH, WALL, FLOOR, STAIRS
-from ..data.monsters import (BOSS_BASE_RANGE, DEATHRATTLE_CHANCE, DEATHRATTLE_MIN_DEPTH,
-                             DEEP_ABILITIES, DEEP_ABILITY_CHANCE, DEEP_ABILITY_MIN_DEPTH,
-                             FINAL_BOSS, GRADES, GRUNT_PROFILES, HIDDEN_BOSS, HIDDEN_BOSS_CHANCE,
+from ..data.monsters import (BOSS_BASE_RANGE, BOSS_HIT_BASE, BOSS_HIT_DEPTH_STEP,
+                             DEATHRATTLE_CHANCE, DEATHRATTLE_MIN_DEPTH, DEEP_ABILITIES,
+                             DEEP_ABILITY_CHANCE, DEEP_ABILITY_MIN_DEPTH, FINAL_BOSS, GRADES,
+                             GRUNT_PROFILES, HIDDEN_BOSS, HIDDEN_BOSS_CHANCE,
                              HIDDEN_BOSS_PROFILES, MID_BOSSES, MONSTER_DEATHRATTLES,
+                             MONSTER_HIT_BASE, MONSTER_HIT_DEPTH_STEP, MONSTER_HIT_MAX,
                              MONSTER_SKILLS, RESIST_CHANCE, RESIST_MIN_DEPTH, RESIST_SCALE,
                              REVIVE_LORD_DEPTH, REVIVE_MIN_DEPTH, REVIVE_SPECIES,
                              SPECIES_DEATHRATTLE, TEMPLATE_BY_NAME, depth_atk, depth_gold,
-                             depth_hp, depth_xp, grade_chances, lord_grade_chance, pick_template,
-                             profile_values, species_range)
+                             depth_hp, depth_xp, grade_chances, lord_grade_chance,
+                             monster_skill_enhancements, monster_skill_level, pick_template,
+                             profile_values, scale_monster_active, scale_monster_passive,
+                             species_range)
 from ..systems import equipment as equip_sys
 from .entities import Item, Monster
 from .geometry import Room
 
-# 怪物被动技能可以叠加的数值字段
-_PASSIVE_ADD_FIELDS = ('dodge', 'crit', 'lifesteal', 'regen', 'dmg_reduce', 'df',
-                       'phys_res', 'magic_res', 'elem_res', 'crit_res', 'heal_res',
-                       'ranged_dodge', 'phys_refract', 'magic_refract', 'magic_reflect')
+# 怪物被动技能可以叠加的数值字段 (与 data.monsters.scale_monster_passive 一致)
 
 
 def apply_profile(m, profile_id, scale=1.0):
@@ -192,8 +193,11 @@ def make_monster(rng, tpl, depth, x, y, grade='normal'):
     m = Monster(x, y, g['name'] + name, sym, color, hp, hp, atk, df, xp_val, gold=gold,
                 grade=grade, base_name=name, species_skill=species_skill,
                 race_skill=race_skill, drop_skill=drop_skill)
-    _apply_monster_skills(m, (species_skill, race_skill))
+    m.skill_level = monster_skill_level(depth)
+    _apply_monster_skills(m, (species_skill, race_skill), depth)
+    _apply_skill_enhancements(m, depth)
     m.attack_range = species_range(name, depth)
+    m.hit = min(MONSTER_HIT_MAX, MONSTER_HIT_BASE + depth // MONSTER_HIT_DEPTH_STEP)
     _apply_depth_traits(m, rng, depth, name, grade)
     return m
 
@@ -229,8 +233,10 @@ def make_boss(rng, spec, depth, x, y, kind):
     m = Monster(x, y, spec['name'], spec['sym'], spec['color'], hp, hp, atk, spec['df'], xp,
                 gold=gold, grade='lord', kind=kind, base_name=spec['name'],
                 is_boss=(kind == 'final_boss'), drop_skill=spec.get('drop_skill', ''))
+    m.skill_level = monster_skill_level(depth)
     m.desc = spec.get('desc', '')
     m.attack_range = BOSS_BASE_RANGE + depth // 5
+    m.hit = BOSS_HIT_BASE + depth // BOSS_HIT_DEPTH_STEP
     passive = spec.get('passive', {})
     for key, value in passive.items():
         if key == 'atk_pct':
@@ -242,7 +248,8 @@ def make_boss(rng, spec, depth, x, y, kind):
     for aid in spec.get('abilities', ()):
         ab = MONSTER_SKILLS.get(aid)
         if ab and ab['type'] == 'active':
-            m.abilities.append({'id': aid, **ab})
+            scaled = scale_monster_active(aid, depth) or ab
+            m.abilities.append({'id': aid, **scaled})
     enr = spec.get('enrage')
     if enr:
         m.enrage_pct, m.enrage_atk_pct = enr
@@ -255,6 +262,7 @@ def make_boss(rng, spec, depth, x, y, kind):
         profile = rng.choice(HIDDEN_BOSS_PROFILES)
     if profile:
         apply_profile(m, profile)
+    _apply_skill_enhancements(m, depth)
     return m
 
 
@@ -263,22 +271,34 @@ def spawn_summon(rng, template_name, depth, x, y):
     return make_monster(rng, TEMPLATE_BY_NAME[template_name], depth, x, y, 'normal')
 
 
-def _apply_monster_skills(m, skill_ids):
+def _apply_monster_skills(m, skill_ids, depth):
+    """套用怪物技能: 被动按技能等级 (Lv.1~Lv.30) 缩放后叠加, 主动按等级缩放数值。"""
+    lvl = monster_skill_level(depth)
     for sid in skill_ids:
         sk = MONSTER_SKILLS.get(sid)
         if not sk:
             continue
         if sk['type'] == 'passive':
-            for key in _PASSIVE_ADD_FIELDS:
-                value = sk.get(key, 0)
-                if value:
+            for key, value in scale_monster_passive(sid, lvl).items():
+                if key == 'atk_pct':
+                    m.atk = int(m.atk * (1 + value / 100))
+                elif key == 'attack_range':
+                    m.attack_range += value
+                else:
                     setattr(m, key, getattr(m, key, 0) + value)
-            if sk.get('atk_pct'):
-                m.atk = int(m.atk * (1 + sk['atk_pct'] / 100))
-            if sk.get('attack_range'):
-                m.attack_range += sk['attack_range']
         else:
-            m.abilities.append({'id': sid, **sk})
+            scaled = scale_monster_active(sid, lvl) or sk
+            m.abilities.append({'id': sid, **scaled})
+
+
+def _apply_skill_enhancements(m, depth):
+    """每 10 级一层额外增强: Lv10 暴击伤害减免, Lv20 技能伤害减免, Lv30 全伤害减免。"""
+    mods, _notes = monster_skill_enhancements(monster_skill_level(depth))
+    for key, value in mods.items():
+        if key == 'skill_res':
+            m.skill_res += value
+        else:
+            setattr(m, key, getattr(m, key, 0) + value)
 
 
 def item_value(rng, kind, depth):

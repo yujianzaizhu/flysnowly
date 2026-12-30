@@ -40,6 +40,7 @@ class SkillTest(unittest.TestCase):
         self.assertEqual(g.player.mp, mp1)  # 没有目标时不消耗法力
 
     def test_buff_lasts_three_actions(self):
+        from game.config import STATUS_TURN_BONUS
         g = Game(seed=3)
         _open_arena(g)
         p = g.player
@@ -47,8 +48,10 @@ class SkillTest(unittest.TestCase):
         g._learn_skill('battle_cry')
         g.step('1')
         self.assertGreater(p.atk, base_atk)
-        self.assertEqual(p.buffs[0]['turns'], 3)
-        for _ in range(3):
+        # 基础 3 回合 + STATUS_TURN_BONUS (状态类技能效果延长)
+        turns = 3 + STATUS_TURN_BONUS
+        self.assertEqual(p.buffs[0]['turns'], turns)
+        for _ in range(turns):
             key = 'w' if g.grid[p.y - 1][p.x] != WALL else 's'
             g.step(key)
         self.assertEqual(p.buffs, [])

@@ -7,6 +7,7 @@ from ..config import BAG_CAPACITY, POTION_STACK, exp_for_level
 from ..data import attributes
 from ..data.attributes import ATTR_IDS, BASIC_ATTACK, START_ATTRS
 from ..data.classes import CLASS_LINEAGE
+from ..data.shop import CONSUMABLES
 from ..data.skills import SKILLS, new_mods
 
 
@@ -62,6 +63,22 @@ class Monster:
     magic_refract: int = 0         # 魔法折射: 距离每多 1 格, 法术伤害降低的百分比
     magic_reflect: int = 0         # 魔法反射 %: 概率把 30% 法术伤害反射给施法者
     profile: str = ''              # 抗性档案 id (RESIST_PROFILES)
+    hit: int = 0                   # 命中 (抵消玩家闪避)
+    skill_res: int = 0             # 技能伤害减免 % (受到技能伤害额外降低, 来自 Lv20/Lv30 增强)
+    skill_level: int = 0           # 怪物技能等级 (Lv.1 ~ Lv.30, 等于所在层数)
+    summon_cd: int = 0             # 持续召唤的冷却回合
+    summoned: int = 0              # 已持续召唤的数量 (有上限)
+    rallied: int = 0               # 被领主/首领召集后的冲刺回合
+    kite_cd: int = 0               # 远程走位 (后撤) 的冷却回合
+    debuffs: list = field(default_factory=list)   # 玩家技能施加的临时减益 [{key,value,turns}]
+
+    def eff(self, key):
+        """某项抗性/闪避在临时减益后的实际值 (最低 0)。"""
+        base = getattr(self, key, 0)
+        for d in self.debuffs:
+            if d['key'] == key:
+                base -= d['value']
+        return max(0, base)
 
 
 @dataclass
@@ -90,6 +107,7 @@ class Player:
     gold: int = 40
     potions: int = 3
     mana_potions: int = 0
+    consumables: dict = field(default_factory=dict)    # 其他药剂: 消耗品 id -> 数量 (每种占 1 格)
     kills: int = 0
     cls: str = ''
     skills: list = field(default_factory=list)
@@ -107,6 +125,11 @@ class Player:
     dot_dmg: int = 0
     hp_regen_acc: float = 0.0                          # 小数回血累积
     mp_regen_acc: float = 0.0                          # 小数回蓝累积
+    # ---- 三转满层职业技能状态 ----
+    capstone_state: dict = field(default_factory=dict)  # 技能 id -> {charge, cd, proficiency, divinity, empowered}
+    capstone_mods: dict = field(default_factory=dict)   # 狂猎神力等动态加成 (差值同步到 mods)
+    fused_parents: list = field(default_factory=list)   # 已用于技能融合的原技能 id (每个技能只能融合一次)
+    elementals: list = field(default_factory=list)      # 召唤的元素体 [{element, turns, pct}]
 
     def __post_init__(self):
         self.exp_next = exp_for_level(self.lvl)
@@ -177,6 +200,11 @@ class Player:
         return max(0, int(round(self.derived('dodge'))) + self.mod('dodge'))
 
     @property
+    def hit_chance(self):
+        """命中率: 主属性换算 + 装备/被动加成, 用于抵消怪物的闪避。"""
+        return max(0, int(round(self.derived('hit'))) + self.mod('hit'))
+
+    @property
     def attack_range(self):
         """普通攻击距离 (战士 1, 游侠 4, 法师 3)。"""
         return BASIC_ATTACK[self.lineage()]['range']
@@ -187,7 +215,10 @@ class Player:
         return BASIC_ATTACK[self.lineage()]['dmg_type']
 
     def active_skills(self):
-        return [sid for sid in self.skills if SKILLS[sid]['type'] == 'active']
+        """主动技能列表 (按键顺序): 三转自动获得的满层职业技能排在最前, 保证可用数字键施放。"""
+        actives = [sid for sid in self.skills if SKILLS[sid]['type'] == 'active']
+        capstones = [sid for sid in actives if SKILLS[sid].get('cat') == 'capstone']
+        return capstones + [sid for sid in actives if sid not in capstones]
 
     def passive_skills(self):
         return [sid for sid in self.skills if SKILLS[sid]['type'] == 'passive']
@@ -195,21 +226,36 @@ class Player:
     # ---------- 背包: 10 格, 每种药水占 1 格, 一格最多堆 10 个 ----------
 
     def bag_count(self, kind):
-        return self.potions if kind == 'potion' else self.mana_potions
+        if kind == 'potion':
+            return self.potions
+        if kind == 'mana':
+            return self.mana_potions
+        return int(self.consumables.get(kind, 0))
 
     def bag_set(self, kind, value):
+        value = max(0, int(value))
         if kind == 'potion':
-            self.potions = max(0, value)
+            self.potions = value
+        elif kind == 'mana':
+            self.mana_potions = value
+        elif value:
+            self.consumables[kind] = value
         else:
-            self.mana_potions = max(0, value)
+            self.consumables.pop(kind, None)
 
     def bag_stacks(self):
-        """背包中的物品堆叠 (每种药水占一格)。"""
+        """背包中的物品堆叠 (每种药水/药剂占一格)。"""
         stacks = []
         for kind, label in (('potion', '治疗药水'), ('mana', '法力药水')):
             n = self.bag_count(kind)
             if n > 0:
                 stacks.append({'kind': kind, 'label': label, 'count': n})
+        for kind in CONSUMABLES:
+            if kind in ('potion', 'mana'):
+                continue
+            n = self.bag_count(kind)
+            if n > 0:
+                stacks.append({'kind': kind, 'label': CONSUMABLES[kind]['name'], 'count': n})
         return stacks
 
     def bag_slots_used(self):
