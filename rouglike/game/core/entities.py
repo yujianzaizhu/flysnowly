@@ -3,7 +3,7 @@
 
 from dataclasses import dataclass, field
 
-from ..config import BAG_CAPACITY, POTION_STACK, exp_for_level
+from ..config import BAG_CAPACITY, CAPSTONE_SKILL_SLOT, POTION_STACK, exp_for_level
 from ..data import attributes
 from ..data.attributes import ATTR_IDS, BASIC_ATTACK, START_ATTRS
 from ..data.classes import CLASS_LINEAGE
@@ -215,10 +215,25 @@ class Player:
         return BASIC_ATTACK[self.lineage()]['dmg_type']
 
     def active_skills(self):
-        """主动技能列表 (按键顺序): 三转自动获得的满层职业技能排在最前, 保证可用数字键施放。"""
+        """主动技能按键槽位列表: 下标 0..9 对应按键 1..9 与 0 (空槽位为 None)。
+
+        三转自动获得的满层职业技能 (如「猎杀」) 固定占用 5 号键 (下标 4), 防止误触;
+        其余主动技能按学习顺序占用其它按键。
+        """
         actives = [sid for sid in self.skills if SKILLS[sid]['type'] == 'active']
         capstones = [sid for sid in actives if SKILLS[sid].get('cat') == 'capstone']
-        return capstones + [sid for sid in actives if sid not in capstones]
+        if not capstones:
+            return actives
+        others = [sid for sid in actives if sid not in capstones]
+        size = max(10, len(others) + len(capstones))
+        slots = [None] * size
+        slots[CAPSTONE_SKILL_SLOT] = capstones[0]
+        free = [i for i in range(size) if i != CAPSTONE_SKILL_SLOT]
+        for sid, idx in zip(others, free):
+            slots[idx] = sid
+        while slots and slots[-1] is None:
+            slots.pop()
+        return slots
 
     def passive_skills(self):
         return [sid for sid in self.skills if SKILLS[sid]['type'] == 'passive']

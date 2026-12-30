@@ -295,10 +295,11 @@ SKILLS = {
                        'desc': '召唤 2 个火元素体 (持续 4 回合): 每回合各自攻击最近的敌人, 造成 45% 法伤的火元素伤害'},
     # ----- 箭神 / 影舞者: 满层职业技能「猎杀」 + 暗影披风 -----
     'hunt': {'name': '猎杀', 'type': 'active', 'cat': 'capstone', 'capstone': 'hunt', 'cost': 0,
-             'kind': 'empower', 'charge_max': 8, 'charge_per_event': 1, 'divinity_cap': 9,
+             'kind': 'empower', 'charge_max': 8, 'charge_per_event': 1,
              'empower_pct': 60,
-             'desc': '每次暴击或击杀累计充能, 充能满获得 1 点狂猎神力; 每点神力提高命中/暴伤/护甲穿透/'
-                     '真伤加成/技能闪避; 主动使用消耗 1 点神力, 对下一击强力增幅'},
+             'desc': '每次暴击或击杀累计充能, 充能满获得 1 点狂猎神力 (上限随技能等级提升, 最高 100); '
+                     '每点神力提高命中/闪避/暴伤/护甲穿透/真伤加成/技能闪避; '
+                     '主动使用消耗 1 点神力, 对下一击强力增幅'},
     'shadow_cloak': {'name': '暗影披风', 'type': 'active', 'cost': 10, 'kind': 'stealth', 'stealth_turns': 4,
                      'buffs': [('crit', 12, 4)],
                      'desc': '进入潜行 4 回合并提高暴击率 12%: 怪物无法发现你; 潜行中首次攻击伤害 +100% 并必定暴露'},

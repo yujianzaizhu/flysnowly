@@ -126,16 +126,16 @@ def bot_action(game, shop_done):
         for cid in ('potion_guard', 'potion_dodge', 'potion_atk', 'potion_crit'):
             if p.bag_count(cid) > 0:
                 return BUFF_POTION_KEYS[cid]
-    actives = p.active_skills()
+    actives = [(slot_key(i + 1), sid) for i, sid in enumerate(p.active_skills()) if sid]
     if adj:
-        for sid in actives:
+        for key, sid in actives:
             if skill_usable(game, sid, adj):
-                return str(actives.index(sid) + 1)
+                return key
     # 远程普通攻击 (~): 游侠 4 格 / 法师 3 格, 射程内有可见敌人时用 ~ 攻击
     if p.attack_range > 1 and game._nearest_visible(p.attack_range) is not None:
-        for sid in actives:
+        for key, sid in actives:
             if skill_usable(game, sid, adj):
-                return str(actives.index(sid) + 1)
+                return key
         return '~'
     if orth:
         target = min(orth, key=lambda m: m.hp)
@@ -151,9 +151,9 @@ def bot_action(game, shop_done):
         if step:
             return DIR_FROM_TO[step]
 
-    for sid in actives:
+    for key, sid in actives:
         if skill_usable(game, sid, adj):
-            return str(actives.index(sid) + 1)
+            return key
 
     # 有闲钱时先逛商店 (补药/换装备/买药剂), 再回地图清怪
     if SHOP_FIRST and game.merchant and game.depth not in shop_done and p.gold >= 60:
@@ -314,7 +314,7 @@ def run_game(seed, max_steps=200000):
                 opts = ov['options']
                 game.step(str((seed + ov['lvl']) % len(opts) + 1))
             elif ov['type'] == 'skill':
-                game.step('1')
+                game.step(str(game.rng.randint(1, len(ov['options']))))
             else:
                 game.step('q')
             continue

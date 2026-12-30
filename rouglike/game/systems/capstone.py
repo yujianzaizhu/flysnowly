@@ -4,11 +4,12 @@
 - 复活 (战士系 战神/神罚骑士): 每次击杀获得充能; 充能满时随机获得属性点;
   复活本身有很长的冷却 (随技能等级降低), 冷却结束后受到致命伤害会自动复活。
 - 技能融合 (法师系 大贤者/元素之主): 每次升级「技能融合」后可融合 1 对技能
-  (1 个职业技能 + 1 个非职业技能) 成为更强的融合技能; 融合技能等级上限 = 10 + 技能融合等级;
+  (1 个职业技能 + 1 个非职业技能) 成为更强的融合技能; 融合技能等级上限 = 10 + 技能融合等级,
+  融合后的等级以职业技能 (主技能) 等级为准;
   每个技能只能融合一次, 融合后的技能不能再次融合, 「技能融合」本身不能融合。
 - 猎杀 (游侠系 箭神/影舞者): 每次暴击或击杀累计充能, 充能满获得 1 点「狂猎神力」;
-  每点神力提高命中、暴击伤害、护甲穿透、真实伤害加成与技能闪避; 主动使用消耗 1 点神力,
-  对下一击进行强力增幅。
+  神力上限随技能等级提升 (Lv.1 20, 最高 100); 每点神力提高命中、闪避、暴击伤害、
+  护甲/物理穿透、真实伤害加成与技能闪避; 主动使用消耗 1 点神力, 对下一击进行强力增幅。
 
 熟练度: 战士/游侠 = 充能次数, 法师 = 技能使用次数; 满足熟练度后在商店花大量金币升级。
 """
@@ -19,10 +20,16 @@ from ..data.skills import SKILLS, build_fused_skill, is_fused_skill
 from . import progression
 from . import skills as skill_sys
 
-# 每点「狂猎神力」提供的加成 (百分比/点数), 随猎杀技能等级增幅
-HUNT_DIVINITY_MODS = {'hit': 3, 'crit_mult': 6, 'armor_pen': 2, 'phys_pen': 2,
-                      'true_dmg_pct': 2, 'skill_dodge': 2}
+# 每点「狂猎神力」提供的加成 (百分比/点数, 随猎杀技能等级增幅); 神力上限随等级提升, 最高 100
+HUNT_DIVINITY_MODS = {'hit': 0.25, 'dodge': 0.2, 'crit_mult': 0.5, 'armor_pen': 0.15,
+                      'phys_pen': 0.15, 'true_dmg_pct': 0.2, 'skill_dodge': 0.15}
+HUNT_DIVINITY_CAP_BASE = 20     # 猎杀 Lv.1 时的神力上限
+HUNT_DIVINITY_CAP_STEP = 20     # 每升 1 级上限 +20
+HUNT_DIVINITY_CAP_MAX = 100     # 神力上限最高 100
 HUNT_LEVEL_SCALE = 0.25
+HUNT_BONUS_LABELS = (('hit', '命中'), ('dodge', '闪避'), ('crit_mult', '暴伤'),
+                     ('armor_pen', '护甲穿透'), ('phys_pen', '物理穿透'),
+                     ('true_dmg_pct', '真伤'), ('skill_dodge', '技能闪避'))
 # 可参与融合的技能分类: 职业技能 + 非职业技能
 FUSION_CLASS_CATS = ('class', 'hidden')
 FUSION_NONCLASS_CATS = ('generic', 'race')
@@ -128,12 +135,40 @@ def hunt_charge_per_event(sid, lvl):
     return SKILLS[sid].get('charge_per_event', 1) + (lvl - 1) // 2
 
 
+def hunt_divinity_cap(sid, lvl):
+    """狂猎神力上限: 随猎杀技能等级提升 (Lv.1 为 20, 每级 +20, 最高 100)。"""
+    return min(HUNT_DIVINITY_CAP_MAX, HUNT_DIVINITY_CAP_BASE + HUNT_DIVINITY_CAP_STEP * (lvl - 1))
+
+
 def hunt_mods(sid, lvl, divinity):
-    """狂猎神力点数换算的属性加成 (随技能等级增幅)。"""
+    """狂猎神力点数换算的属性加成 (随技能等级增幅; 有神力时每项至少 +1)。"""
     if divinity <= 0:
         return {}
     factor = divinity * (1 + HUNT_LEVEL_SCALE * (lvl - 1))
-    return {k: int(round(v * factor)) for k, v in HUNT_DIVINITY_MODS.items()}
+    return {k: max(1, int(round(v * factor))) for k, v in HUNT_DIVINITY_MODS.items()}
+
+
+def hunt_bonus_parts(player):
+    """狂猎神力状态: 返回 (标题文本, 当前加成条目列表); 未学会猎杀时返回 (None, [])。"""
+    sid = capstone_of(player, 'hunt')
+    if not sid:
+        return None, []
+    lvl = progression.skill_level(player, sid)
+    st = state(player, sid)
+    cap = hunt_divinity_cap(sid, lvl)
+    if st['divinity'] <= 0:
+        return (f'狂猎神力 0/{cap} (暴击/击杀充能, 每满 {hunt_charge_max(sid, lvl)} 点获得 1 点神力)', [])
+    mods = hunt_mods(sid, lvl, st['divinity'])
+    parts = [f'{label}+{mods[k]}%' for k, label in HUNT_BONUS_LABELS if mods.get(k, 0) > 0]
+    return f'狂猎神力 {st["divinity"]}/{cap}', parts
+
+
+def hunt_bonus_text(player):
+    """属性界面显示的狂猎神力当前加成 (单行文本; 未学会猎杀时返回 None)。"""
+    head, parts = hunt_bonus_parts(player)
+    if head is None:
+        return None
+    return f'{head}: ' + ' '.join(parts) if parts else head
 
 
 def refresh_hunt_mods(player):
@@ -160,7 +195,7 @@ def _on_hunt_event(game, sid, lvl, reason):
     cmax = hunt_charge_max(sid, lvl)
     if st['charge'] >= cmax:
         st['charge'] -= cmax
-        cap = SKILLS[sid].get('divinity_cap', 9)
+        cap = hunt_divinity_cap(sid, lvl)
         if st['divinity'] < cap:
             st['divinity'] += 1
             game.add_msg(f'【猎杀】{reason}充能完成, 狂猎神力 +1! (当前 {st["divinity"]}/{cap})',
@@ -243,13 +278,13 @@ def fuse(player, class_sid, other_sid):
     if other_sid not in other_opts:
         return None, '必须选择一个未被融合过的非职业技能 (通用/种族)。'
     lvl_a = progression.skill_level(player, class_sid)
-    lvl_b = progression.skill_level(player, other_sid)
     new_sid = build_fused_skill(class_sid, other_sid)
     progression.forget_skill(player, class_sid)
     progression.forget_skill(player, other_sid)
     player.fused_parents.extend([class_sid, other_sid])
     progression.learn_skill(player, new_sid)
-    new_lvl = min(max(lvl_a, lvl_b), progression.max_skill_level(new_sid, player))
+    # 融合后等级以职业(主)技能等级为准
+    new_lvl = min(lvl_a, progression.max_skill_level(new_sid, player))
     player.skill_levels[new_sid] = new_lvl
     if SKILLS[new_sid]['type'] == 'passive':
         progression._apply_passive_delta(player, new_sid, 1, new_lvl)

@@ -215,11 +215,17 @@ def _class_overlay_lines(ov):
         if cls.get('feature'):
             content.extend(_panel_text('特色: ' + cls['feature'], 'bright_cyan', width=MAP_W - 4,
                                        indent='     '))
+        special = cls.get('special', ())
+        if special:
+            sp_names = ', '.join(SKILLS[s]['name'] for s in special)
+            content.extend(_panel_text('特色技能: ' + sp_names, 'bright_green', width=MAP_W - 4,
+                                       indent='     '))
         sk_names = ', '.join(SKILLS[s]['name'] for s in cls['skills'])
         content.extend(_panel_text('技能池: ' + sk_names, 'gray', width=MAP_W - 4, indent='     '))
     content.append('')
-    content.extend(_panel_text('转职后可学习该职业技能 (五选一, 每次转职学 2 个, 可花金币重新随机; '
-                               '技能栏满时会进入替换面板)', 'gray', width=MAP_W - 4, indent='  '))
+    content.extend(_panel_text('转职后可学习该职业技能 (五选一, 每次转职学 2 个, 该职业的特色技能必定出现在'
+                               '选项最前面; 可花金币重新随机; 技能栏满时会进入替换面板)',
+                               'gray', width=MAP_W - 4, indent='  '))
     if ov.get('note'):
         content.extend(_panel_text(ov['note'], 'bright_red', width=MAP_W - 4, indent='  '))
     return _paged_panel(content, ov, footer_key='请按数字键选择')
@@ -228,6 +234,7 @@ def _class_overlay_lines(ov):
 def _skill_overlay_lines(ov, gold):
     cls = CLASSES[ov['cls']]
     picks = ov.get('picks', 1)
+    special = set(cls.get('special', ()))
     content = [
         c(f'* {cls["name"]}: 选择技能 (还可学 {picks} 个)   金币: {gold}', 'bright_yellow', bold=True),
         '',
@@ -235,7 +242,7 @@ def _skill_overlay_lines(ov, gold):
     for i, sid in enumerate(ov['options'], 1):
         sk = SKILLS[sid]
         label = skill_sys.skill_type_label(sk)
-        cat_tag = ''
+        cat_tag = ' [特色]' if sid in special else ''
         if sk.get('cat') == 'capstone':
             cat_tag = ' [满层职业技能]'
         elif sk.get('cat') == 'fused':
@@ -252,7 +259,7 @@ def _skill_overlay_lines(ov, gold):
     content.append(c('  q. 跳过剩余技能选择', 'gray'))
     if ov.get('note'):
         content.extend(_panel_text(ov['note'], 'bright_red', width=MAP_W - 4, indent='  '))
-    return _paged_panel(content, ov, footer_key='按 1-5 选择技能')
+    return _paged_panel(content, ov, footer_key=f'按 1-{max(1, len(ov["options"]))} 选择技能')
 
 
 def _slot_key(i):
@@ -499,7 +506,7 @@ def capstone_text(p, sid):
     if kind == 'hunt':
         return (f'充能 {st["charge"]}/{capstone.hunt_charge_max(sid, lvl)} '
                 f'(每次暴击/击杀 +{capstone.hunt_charge_per_event(sid, lvl)}); '
-                f'狂猎神力 {st["divinity"]}/{sk.get("divinity_cap", 9)}'
+                f'狂猎神力 {st["divinity"]}/{capstone.hunt_divinity_cap(sid, lvl)}'
                 f'{" [下一击已增幅]" if st.get("empowered") else ""}; 熟练度 {st["proficiency"]}/'
                 f'{capstone.upgrade_proficiency_need(p, sid)} (充能次数)')
     if kind == 'fusion':
@@ -509,34 +516,72 @@ def capstone_text(p, sid):
     return ''
 
 
+def _attr_group_lines(title, rows, color='bright_white'):
+    """人物属性分组: 首行带【分组名】, 后续行与首行内容左对齐 (超宽自动折行)。
+
+    rows 的每项可以是字符串 (按显示宽度折行), 也可以是 (前缀, 条目列表) 元组
+    (按条目折行, 不切断单个条目)。
+    """
+    head = f'  【{title}】'
+    pad = ' ' * display_width(head)
+    limit = max(16, MAP_W - 2 - display_width(head))
+    out = []
+    for row in rows:
+        if isinstance(row, tuple):
+            chunks = _wrap_items(row[0], row[1], limit, sep=' ', indent='', cont_indent='')
+        else:
+            chunks = wrap_text(row, limit)
+        for chunk in chunks:
+            if out:
+                out.append(pad + c(chunk, color))
+            else:
+                out.append(c(head, 'bright_cyan', bold=True) + c(chunk, color))
+    return out
+
+
 def _character_attributes_lines(game):
     p = game.player
     cls_name = CLASSES[p.cls]['name'] if p.cls else '流浪者'
     basic = DMG_LABELS.get(p.basic_dmg_type, p.basic_dmg_type)
     lines = [
-        c(f'* 人物属性  Lv.{p.lvl} {cls_name}   (a/d 翻页 c/q 返回)', 'bright_yellow', bold=True),
+        c(f'* 人物属性  Lv.{p.lvl} {cls_name}   第 {game.depth} 层   (a/d 翻页 c/q 返回)',
+          'bright_yellow', bold=True),
         '  ' + _bar_line(p, width=12),
-        c(f'  力量 {p.attr("strength")}  敏捷 {p.attr("dexterity")}  智力 {p.attr("intellect")}', 'bright_white'),
-        c(f'  攻击 {p.atk}  法伤 {p.magic}  防御 {p.df}  普攻 {basic}·{p.attack_range}格', 'bright_white'),
-        c(f'  暴击 {p.crit_chance}%  暴伤 +{p.mod("crit_mult")}%  闪避 {p.dodge_chance}%  '
-          f'命中 {p.hit_chance}%', 'bright_white'),
-        c(f'  减伤 {p.mod("dmg_reduce")}%  法术伤害 +{p.mod("spell_pct")}%  '
-          f'法术暴击 {p.mod("spell_crit")}%  技能暴击 {p.mod("skill_crit")}%', 'bright_white'),
-        c(f'  穿透: 物理 {p.mod("phys_pen")}%  护甲 {p.mod("armor_pen")}%  法术 {p.mod("magic_pen")}%  '
-          f'元素 {p.mod("elem_pen")}%', 'bright_white'),
-        c(f'  折射抵抗 {p.mod("refract_resist")}%  反射抵抗 {p.mod("reflect_resist")}%  '
-          f'技能闪避 {p.mod("skill_dodge")}%  真伤加成 {p.mod("true_dmg_pct")}%', 'bright_white'),
-        c(f'  技能栏 {progression.skill_slots_used(p)}/{progression.skill_cap(p)}  '
-          f'经验 {p.exp}/{p.exp_next}  击杀 {p.kills}  金币 {p.gold}', 'bright_white'),
-        c(f'  背包 {p.bag_slots_used()}/{BAG_CAPACITY}: 治疗药水 {p.potions}/{POTION_STACK}  '
-          f'法力药水 {p.mana_potions}/{POTION_STACK}', 'bright_white'),
-        c(f'  其他药剂 (p治疗 m法力 g闪避 f暴击 t狂暴 v铁壁): {consumables_text(p)}',
-          'bright_white'),
     ]
+    lines.extend(_attr_group_lines('基础', [
+        f'力量 {p.attr("strength")}  敏捷 {p.attr("dexterity")}  智力 {p.attr("intellect")}',
+        f'攻击 {p.atk}  法伤 {p.magic}  防御 {p.df}  普攻 {basic}·{p.attack_range}格',
+    ]))
+    lines.extend(_attr_group_lines('战斗', [
+        f'暴击 {p.crit_chance}%  暴伤 +{p.mod("crit_mult")}%  命中 {p.hit_chance}%  '
+        f'闪避 {p.dodge_chance}%',
+        f'减伤 {p.mod("dmg_reduce")}%  法术伤害 +{p.mod("spell_pct")}%  '
+        f'法术暴击 {p.mod("spell_crit")}%  技能暴击 {p.mod("skill_crit")}%',
+        f'穿透 物理 {p.mod("phys_pen")}% 护甲 {p.mod("armor_pen")}% '
+        f'法术 {p.mod("magic_pen")}% 元素 {p.mod("elem_pen")}%',
+        f'抗性 折射 {p.mod("refract_resist")}% 反射 {p.mod("reflect_resist")}% '
+        f'技能闪避 {p.mod("skill_dodge")}% 真伤 +{p.mod("true_dmg_pct")}%',
+    ]))
+    lines.extend(_attr_group_lines('进度', [
+        f'技能栏 {progression.skill_slots_used(p)}/{progression.skill_cap(p)}  '
+        f'经验 {p.exp}/{p.exp_next}  击杀 {p.kills}  金币 {p.gold}',
+    ]))
+    lines.extend(_attr_group_lines('物品', [
+        f'背包 {p.bag_slots_used()}/{BAG_CAPACITY}: 治疗药水 {p.potions}/{POTION_STACK}  '
+        f'法力药水 {p.mana_potions}/{POTION_STACK}',
+        f'药剂 (p治疗 m法力 g闪避 f暴击 t狂暴 v铁壁): {consumables_text(p)}',
+    ]))
+    from ..systems import capstone
+    status = []
+    hunt_head, hunt_parts = capstone.hunt_bonus_parts(p)
+    if hunt_head:
+        status.append((f'{hunt_head}: ', hunt_parts) if hunt_parts else hunt_head)
     if p.elementals:
-        elems = ', '.join(f'{ELEMENT_LABELS.get(el.get("element", "fire"), "元素")}元素体'
-                          f'({el["turns"]}回合,{el["pct"]}%)' for el in p.elementals)
-        lines.append(c(f'  元素体: {elems}', 'bright_cyan'))
+        elems = [f'{ELEMENT_LABELS.get(el.get("element", "fire"), "元素")}元素体'
+                 f'({el["turns"]}回合,{el["pct"]}%)' for el in p.elementals]
+        status.append(('元素体: ', elems))
+    if status:
+        lines.extend(_attr_group_lines('状态', status, color='bright_magenta'))
     return lines
 
 
@@ -546,7 +591,7 @@ def _character_skill_lines(game):
         return [c('  技能: 升到 5 级后转职学习技能', 'gray')]
     lines = [c(f'  技能 ({progression.skill_slots_used(p)}/{progression.skill_cap(p)}) 当前等级效果:',
                'bright_white', bold=True)]
-    for sid in p.skills:
+    for sid in progression.ordered_skills(p):
         lines.extend(_skill_block_lines(p, sid))
     return lines
 
@@ -731,11 +776,13 @@ def _skill_lines(game):
     p = game.player
     items = []
     for i, sid in enumerate(p.active_skills(), 1):
+        if sid is None:
+            continue
         sk = SKILLS[sid]
         lvl = progression.skill_level(p, sid)
         cost = skill_sys.skill_cost(sid, lvl)
         color = 'bright_cyan' if p.mp >= cost else 'gray'
-        sep = '' if i == 1 else '  '
+        sep = '  ' if items else ''
         items.append((f'{sep}[{_slot_key(i)}]{sk["name"]}({cost})Lv{lvl}', color, False))
     passives = [f'{SKILLS[sid]["name"]}({progression.skill_level(p, sid)})' for sid in p.passive_skills()]
     if passives:
@@ -1006,6 +1053,7 @@ def render_title():
         '        元素体·元素化·元素合体(元素师)/疾风(弓手)/潜行·暗杀(刺客)',
         '        三转自动获得满层职业技能: 复活(战士: 击杀充能后可复活, 冷却长)',
         '        技能融合(法师: 按 k 融合职业技能+非职业技能)/猎杀(游侠: 充能得狂猎神力, 主动消耗 1 点强化下一击)',
+        '        主动类满层职业技能固定在 5 号键 (防误触); 转职选项优先给出该职业的特色技能',
         '  背包: 10 格 (每种药水/药剂占 1 格, 每格最多 10 个, 每件装备占 1 格)',
         '        怪物掉落属性药剂(低级/中级/高级)与增益药剂(闪避/暴击/狂暴/铁壁)',
         '  怪物: 技能等级 Lv.1~Lv.30 随层数成长, 每 10 级额外增强 (暴击/技能/全伤害减免)',

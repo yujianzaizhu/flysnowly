@@ -90,6 +90,26 @@ def skill_cap(player):
     return MAX_SKILLS + max(0, int(player.mod('skill_slots')))
 
 
+def ordered_skills(player):
+    """人物属性面板的技能展示顺序: 职业特色技能 → 职业本命/三转满层/专属技能 → 融合技能
+    → 隐藏/种族技能 → 通用技能 (同组内保持学习顺序)。"""
+    special = set(CLASSES.get(player.cls or '', {}).get('special', ()))
+
+    def rank(sid):
+        cat = SKILLS.get(sid, {}).get('cat', 'class')
+        if sid in special:
+            return 0
+        if cat in ('heart', 'capstone', 'class'):
+            return 1
+        if cat == 'fused':
+            return 2
+        if cat in ('hidden', 'race'):
+            return 3
+        return 4
+
+    return sorted(player.skills, key=rank)
+
+
 def heart_skill_for_class(class_id):
     """该职业所属系别的本命被动技能 id。"""
     return HEART_BY_LINEAGE.get(CLASS_LINEAGE.get(class_id))
@@ -154,13 +174,22 @@ def max_skill_level(sid, player=None):
 
 
 def roll_skill_options(player, class_id, rng):
-    """为指定职业随机抽取 SKILL_OPTION_COUNT (5) 个未拥有的技能选项 (专属技能优先, 不足时用通用技能补齐)。"""
-    pool = [sid for sid in CLASSES[class_id]['skills'] if sid not in player.skills]
-    if len(pool) < SKILL_OPTION_COUNT:
-        extra = [sid for sid in SKILLS if sid not in player.skills and sid not in pool
-                 and SKILLS[sid].get('cat') == 'generic']
-        pool += extra
-    return rng.sample(pool, min(SKILL_OPTION_COUNT, len(pool)))
+    """为指定职业抽取技能选项 (最多 SKILL_OPTION_COUNT 个未拥有的职业技能)。
+
+    该职业的特色技能 (CLASSES[...]['special']) 必定出现在选项最前面, 其余名额从该职业的
+    专属技能中随机补齐; 只有该职业的专属技能全部学会后才会用通用技能补位。
+    """
+    owned = set(player.skills)
+    cls = CLASSES[class_id]
+    pool = [sid for sid in cls['skills'] if sid not in owned]
+    picks = [sid for sid in cls.get('special', ()) if sid in pool]
+    rest = [sid for sid in pool if sid not in picks]
+    rng.shuffle(rest)
+    picks += rest[:max(0, SKILL_OPTION_COUNT - len(picks))]
+    if not picks:
+        extra = [sid for sid in SKILLS if sid not in owned and SKILLS[sid].get('cat') == 'generic']
+        picks = rng.sample(extra, min(SKILL_OPTION_COUNT, len(extra)))
+    return picks
 
 
 def _apply_passive_delta(player, sid, old_level, new_level):

@@ -17,8 +17,8 @@ from ..config import (HAZARD_TURNS, MAX_DEPTH, MONSTER_ACTIVE_LEVEL_GROWTH,
 # 生命/攻击/经验/金币 的基准值按层数换算, 再乘上物种倍率与等阶倍率。
 # 成长指数比旧版更高 (HP 1.38 / ATK 1.19): 高层怪物成长更快, 需要装备/技能/药剂配合
 # (通关率保持在 5% 以下); 基准值相应下调, 使前中期节奏与旧版接近
-HP_BASE, HP_POW = 10.0, 1.43
-ATK_BASE, ATK_POW = 3.4, 1.23
+HP_BASE, HP_POW = 10.2, 1.43
+ATK_BASE, ATK_POW = 3.45, 1.23
 XP_BASE, XP_POW = 6.0, 1.32
 GOLD_BASE, GOLD_POW = 6.0, 0.92
 

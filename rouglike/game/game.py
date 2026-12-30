@@ -382,7 +382,7 @@ class Game:
         slot = _digit_slot(k)
         if slot is not None:
             actives = p.active_skills()
-            if 0 <= slot < len(actives):
+            if 0 <= slot < len(actives) and actives[slot]:
                 self._cast_skill(actives[slot])
             else:
                 self.add_msg('没有对应的主动技能。', 'gray')

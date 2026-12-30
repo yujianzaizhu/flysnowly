@@ -56,6 +56,7 @@ MAX_SKILL_LEVELS = {'generic': 10, 'class': 10, 'hidden': 10, 'race': 10, 'heart
 # 每次转职可学习的技能数量 (可替换已有技能)
 SKILLS_PER_PROMOTION = 2
 SKILL_OPTION_COUNT = 5      # 转职时可选的技能数量 (五选一, 每次转职学 2 个)
+CAPSTONE_SKILL_SLOT = 4     # 满层职业技能 (主动类, 如「猎杀」) 固定在 5 号键 (下标 4), 防误触
 SKILL_LEVEL_GROWTH = 0.15   # 技能每升 1 级, 数值效果 +15%
 SKILL_CAT_LABELS = {'generic': '通用', 'class': '专属', 'hidden': '隐藏', 'race': '种族',
                     'heart': '职业', 'capstone': '满层', 'fused': '融合'}

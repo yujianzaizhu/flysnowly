@@ -7,8 +7,9 @@ import tempfile
 import unittest
 
 from game import Game, persistence as save
-from game.config import (CAPSTONE_PROF_PER_LEVEL, FLOOR, FUSED_BASE_CAP, HAZARD, MAX_SKILLS,
-                         SKILL_CAT_LABELS, SKILL_EVOLVE_COST_UP, SKILL_EVOLVE_LEVELS, exp_for_level)
+from game.config import (CAPSTONE_PROF_PER_LEVEL, CAPSTONE_SKILL_SLOT, FLOOR, FUSED_BASE_CAP,
+                         HAZARD, MAX_SKILLS, SKILL_CAT_LABELS, SKILL_EVOLVE_COST_UP,
+                         SKILL_EVOLVE_LEVELS, exp_for_level)
 from game.core.entities import Monster
 from game.data.attributes import ATTR_IDS, PRIMARY_ATTR
 from game.data.skills import SKILLS
@@ -371,6 +372,19 @@ class SkillFusionTest(unittest.TestCase):
         self.assertIsNone(g.overlay)
         self.assertTrue(any(sid.startswith('fused_') for sid in p.skills))
 
+    def test_fused_level_follows_class_skill_level(self):
+        g, p = self._setup()
+        p.skill_levels['heavy_strike'] = 6
+        p.skill_levels['g_tough'] = 2
+        new_sid, _ = capstone.fuse(p, 'heavy_strike', 'g_tough')
+        self.assertEqual(progression.skill_level(p, new_sid), 6)
+        # 职业技能等级超过融合上限时按上限截断
+        g2, p2 = self._setup()
+        p2.skill_levels['heavy_strike'] = 99
+        new2, _ = capstone.fuse(p2, 'heavy_strike', 'g_tough')
+        self.assertEqual(progression.skill_level(p2, new2),
+                         progression.max_skill_level(new2, p2))
+
     def test_skill_cast_counts_fusion_proficiency(self):
         g, p = self._setup()
         g._open_fusion()
@@ -396,17 +410,39 @@ class HuntCapstoneTest(unittest.TestCase):
         st = capstone.state(p, 'hunt')
         cmax = capstone.hunt_charge_max('hunt', 1)
         hit0 = p.mods['hit']
+        dodge0 = p.mods['dodge']
         for _ in range(cmax):
             capstone.on_crit(g)
         self.assertEqual(st['divinity'], 1)
-        self.assertEqual(p.mods['hit'], hit0 + 3)              # 神力 +1 → 命中 +3
+        self.assertGreater(p.mods['hit'], hit0)                # 神力 +1 → 命中提升
+        # 神力点数按比例换算成各项加成 (12 点神力: 命中 0.25*12=3, 闪避 0.2*12=2.4→2)
+        st['divinity'] = 12
+        capstone.refresh_hunt_mods(p)
+        self.assertEqual(p.mods['hit'], hit0 + 3)
+        self.assertEqual(p.mods['dodge'], dodge0 + 2)
+
+    def test_divinity_cap_scales_with_level_up_to_100(self):
+        self.assertEqual([capstone.hunt_divinity_cap('hunt', lv) for lv in range(1, 6)],
+                         [20, 40, 60, 80, 100])
+        self.assertEqual(capstone.hunt_divinity_cap('hunt', 9), 100)
+
+    def test_hunt_bonus_text_shows_current_bonuses(self):
+        g, p = self._setup()
+        self.assertIn('狂猎神力 0/20', capstone.hunt_bonus_text(p))
+        st = capstone.state(p, 'hunt')
+        st['divinity'] = 12
+        capstone.refresh_hunt_mods(p)
+        text = capstone.hunt_bonus_text(p)
+        self.assertIn('狂猎神力 12/20', text)
+        for label in ('命中', '闪避', '暴伤', '护甲穿透', '真伤'):
+            self.assertIn(label, text)
 
     def test_active_empower_consumes_divinity_for_next_hit(self):
         g, p = self._setup()
         st = capstone.state(p, 'hunt')
         st['divinity'] = 2
         capstone.refresh_hunt_mods(p)
-        g.step('1')                                            # 主动使用「猎杀」
+        g.step(str(CAPSTONE_SKILL_SLOT + 1))                   # 5 号键主动使用「猎杀」
         self.assertEqual(st['divinity'], 1)
         self.assertTrue(st['empowered'])
         bonus = capstone.hunt_empower_bonus(p)
@@ -424,7 +460,7 @@ class HuntCapstoneTest(unittest.TestCase):
             st = capstone.state(p, 'hunt')
             st['divinity'] = 1
             if empower:
-                g.step('1')
+                g.step(str(CAPSTONE_SKILL_SLOT + 1))
             m = g.monsters[0]
             before = m.hp
             g.step('d')
@@ -434,7 +470,7 @@ class HuntCapstoneTest(unittest.TestCase):
     def test_hunt_upgrade_increases_divinity_power(self):
         g, p = self._setup()
         st = capstone.state(p, 'hunt')
-        st['divinity'] = 1
+        st['divinity'] = 20
         capstone.refresh_hunt_mods(p)
         hit_lv1 = p.mods['hit']
         st['proficiency'] = capstone.upgrade_proficiency_need(p, 'hunt')
@@ -560,10 +596,10 @@ class CapstoneGrantTest(unittest.TestCase):
         for _ in range(capstone.hunt_charge_max('hunt', 1)):
             capstone.on_crit(g3)
         self.assertEqual(st3['divinity'], 1)
-        # 「猎杀」是主动技能: 自动排在技能栏第 1 位, 用数字键 1 即可主动使用
-        self.assertEqual(p3.active_skills()[0], 'hunt')
+        # 「猎杀」是主动技能: 固定放在 5 号键 (下标 4), 防止放在 1 号键误触
+        self.assertEqual(p3.active_skills()[CAPSTONE_SKILL_SLOT], 'hunt')
 
-    def test_auto_granted_active_capstone_stays_within_digit_keys(self):
+    def test_auto_granted_active_capstone_is_bound_to_key_5(self):
         g = Game(seed=2)
         p = self._ladder_to_tier3(g, 3, 1)                # 箭神 (猎杀)
         g.step('q')
@@ -571,13 +607,96 @@ class CapstoneGrantTest(unittest.TestCase):
                     'shadow_strike', 'shadow_pierce', 'annihilate', 'judgment', 'meteor'):
             g._learn_skill(sid)                           # 学满 10 个主动技能
         actives = p.active_skills()
-        self.assertEqual(actives[0], 'hunt')
-        self.assertLess(actives.index('hunt'), 10)        # 仍可用数字键施放 (第 1 位)
+        self.assertEqual(actives[CAPSTONE_SKILL_SLOT], 'hunt')   # 5 号键
+        self.assertNotEqual(actives[0], 'hunt')                  # 1 号键不是满层技能
+        self.assertEqual(actives[0], 'snipe')                    # 其它主动技能仍按学习顺序占用 1 号键
         p.mp = 0
         st = capstone.state(p, 'hunt')
         st['divinity'] = 1
         g.step('1')
+        self.assertFalse(st['empowered'])                         # 1 号键: 不是「猎杀」
+        g.step(str(CAPSTONE_SKILL_SLOT + 1))                      # 5 号键才施放「猎杀」
         self.assertTrue(st['empowered'])
+
+    def test_capstone_slot_padded_when_few_other_actives(self):
+        g = Game(seed=2)
+        p = self._ladder_to_tier3(g, 3, 1)                # 箭神 (猎杀) 尚未学习任何技能
+        g.step('q')
+        actives = p.active_skills()
+        self.assertEqual(len(actives), 5)
+        self.assertEqual(actives[CAPSTONE_SKILL_SLOT], 'hunt')
+        self.assertTrue(all(sid is None for sid in actives[:CAPSTONE_SKILL_SLOT]))
+        g._learn_skill('snipe')
+        actives = p.active_skills()
+        self.assertEqual(actives[0], 'snipe')
+        self.assertEqual(actives[CAPSTONE_SKILL_SLOT], 'hunt')
+
+
+class PromotionSkillOptionsTest(unittest.TestCase):
+    """转职技能选项: 优先给出该职业的特色技能, 不拿通用技能顶掉专属技能。"""
+
+    def test_class_special_skills_are_in_the_class_pool(self):
+        from game.data.classes import CLASSES
+        for cid, cls in CLASSES.items():
+            for sid in cls.get('special', ()):
+                self.assertIn(sid, cls['skills'], f'{cid} 的特色技能 {sid} 必须在职业技能池内')
+                self.assertEqual(SKILLS[sid].get('cat'), 'class')
+
+    def test_promotion_options_start_with_class_special_skills(self):
+        from game.data.classes import CLASSES
+        g = Game(seed=7)
+        p = g.player
+        p.lvl = 4
+        p.exp_next = exp_for_level(4)
+        p.exp = p.exp_next - 1
+        g._gain_exp(1)
+        g.step('1')                                   # 5 级: 战士
+        g.step('q')
+        p.lvl = 11
+        p.exp_next = exp_for_level(11)
+        p.exp = p.exp_next - 1
+        g._gain_exp(1)
+        g.step('1')                                   # 12 级: 狂战士
+        options = g.overlay['options']
+        special = CLASSES['berserker']['special']
+        self.assertEqual(options[:len(special)], special)   # 特色技能排在最前
+        for sid in options:
+            self.assertIn(sid, CLASSES['berserker']['skills'])   # 全部是职业技能
+
+    def test_no_generic_skill_while_class_skills_remain(self):
+        g = Game(seed=7)
+        p = g.player
+        p.cls = 'sage'
+        rng = random.Random(3)
+        # 大贤者只有 5 个职业技能: 学走 2 个后还剩 3 个, 仍然只给职业技能 (数量不足 5 个就只给这些)
+        for sid in ('apocalypse', 'void_bolt'):
+            progression.learn_skill(p, sid)
+        for _ in range(20):
+            options = progression.roll_skill_options(p, 'sage', rng)
+            self.assertTrue(options)
+            for sid in options:
+                self.assertEqual(SKILLS[sid].get('cat'), 'class', f'不应混入通用技能: {sid}')
+        # 职业技能全部学完后才用通用技能补位
+        for sid in ('omniscience', 'arcane_body', 'truth_pierce'):
+            progression.learn_skill(p, sid)
+        options = progression.roll_skill_options(p, 'sage', rng)
+        self.assertTrue(options)
+        self.assertTrue(all(SKILLS[sid].get('cat') == 'generic' for sid in options))
+
+    def test_reroll_keeps_special_skill_when_not_learned(self):
+        g = Game(seed=7)
+        p = g.player
+        p.gold = 500
+        p.cls = 'berserker'
+        p.skills = ['heart_warrior']
+        p.skill_levels = {'heart_warrior': 1}
+        g.overlay = {'type': 'skill', 'cls': 'berserker',
+                     'options': progression.roll_skill_options(p, 'berserker', g.rng),
+                     'rerolls': 0, 'picks': 2, 'note': ''}
+        for _ in range(3):
+            g.step('r')
+            self.assertIn('blood_bath', g.overlay['options'])
+            self.assertIn('blood_pact', g.overlay['options'])
 
 
 class WeightedLevelUpTest(unittest.TestCase):
@@ -655,6 +774,35 @@ class NewFeatureRenderTest(unittest.TestCase):
         out = render.render_screen(g)
         self.assertIn('5. ', out)                             # 5 个技能选项全部显示
         self.assertTrue(CLASSES['warrior'].get('feature'))
+
+    def test_character_panel_groups_class_skills_before_generic(self):
+        from game.ui import render
+        g = Game(seed=3)
+        p = g.player
+        p.cls = 'wargod'
+        p.mp = 200
+        g._learn_skill('g_tough')          # 通用技能
+        g._learn_skill('heavy_strike')     # 职业专属技能
+        g._learn_skill('blood_tide')       # 职业特色技能
+        g._learn_skill('wargod_revive')    # 三转满层职业技能
+        self.assertEqual(progression.ordered_skills(p),
+                         ['blood_tide', 'heavy_strike', 'wargod_revive', 'g_tough'])
+        text = '\n'.join(render._character_skill_lines(g))
+        pos = [text.index(n) for n in ('血潮', '重击', '战神不灭', '强身健体')]
+        self.assertEqual(pos, sorted(pos))                    # 职业特色 → 专属+满层 → 通用
+
+    def test_character_attributes_show_hunt_divinity_bonus(self):
+        from game.ui import render
+        g = Game(seed=3)
+        p = g.player
+        g._learn_skill('hunt')
+        st = capstone.state(p, 'hunt')
+        st['divinity'] = 12
+        capstone.refresh_hunt_mods(p)
+        text = '\n'.join(render._character_attributes_lines(g))
+        self.assertIn('狂猎神力 12/20', text)
+        self.assertIn('护甲穿透+2%', text)
+        self.assertIn('真伤+2%', text)
 
 
 class SaveFusedSkillTest(unittest.TestCase):
