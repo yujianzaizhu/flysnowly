@@ -3,10 +3,13 @@
 
 规则:
     - 6 个部位, 每个部位最多装备 1 件装备。
-    - 等阶 (白银/黄金/史诗/传说/神器) 决定: 可出现的品质范围、附加词缀条数、可强化等级上限。
+    - 等阶 (白银/黄金/秘银/耀金/紫晶/神器) 决定: 可出现的品质范围、附加词缀条数、可强化等级上限。
     - 品质 (普通/优良/卓越/完美/绝世) 决定数值倍率。
-    - 史诗最多强化 +1, 传说最多 +3, 神器最多 +5 (在商店铸造升级)。
+    - 秘银最多强化 +1, 耀金最多 +3, 紫晶最多 +5, 神器最多 +7 (在商店铸造升级)。
     - 同名装备唯一, 玩家只能拥有 1 件。
+    - 神器 (holy) 为隐藏等阶: 固定 5000 金币; 每件额外提供 10 点全抗性与 10 点神力增幅,
+      拥有英雄后缀, 且分「通用」与「限定职业」两种 (限定职业的神器只能由对应职业系穿戴);
+      通关后神器后缀会改为玩家署名。
 """
 
 # 部位: (id, 显示名)
@@ -32,26 +35,53 @@ QUALITY_INDEX = {q[0]: i for i, q in enumerate(QUALITIES)}
 QUALITY_INFO = {q[0]: {'name': q[1], 'color': q[2], 'mult': q[3], 'price_mult': q[4]} for q in QUALITIES}
 
 # 等阶: qmin/qmax 为可出现的品质下标区间; affixes 为附加词缀条数; max_level 为铸造升级上限
-# 圣阶 (holy) 为隐藏等阶: 不在常规掉落/商店池中, 仅通过商店隐藏商品 (≤5%) 或极少数隐藏掉落出现,
-# 属性与可锻造层数都高于神器
+# 神器 (holy) 为隐藏等阶: 不在常规掉落/商店池中, 仅通过商店隐藏商品 (随层数 ≤2%, 10 层起)、
+# Boss 掉落或副本掉落出现; 属性与可锻造层数都高于紫晶
+# 神器分两级 (按品质): 普通/优良/卓越 = 低级神器, 完美/绝世 = 高级神器
 TIERS = {
     'silver': {'name': '白银', 'color': 'white', 'qmin': 0, 'qmax': 2, 'affixes': 1, 'power': 1.15,
                'max_level': 0, 'price': 28},
     'gold': {'name': '黄金', 'color': 'yellow', 'qmin': 0, 'qmax': 2, 'affixes': 2, 'power': 1.7,
              'max_level': 0, 'price': 85},
-    'epic': {'name': '史诗', 'color': 'bright_magenta', 'qmin': 1, 'qmax': 3, 'affixes': 3, 'power': 2.5,
+    'epic': {'name': '秘银', 'color': 'bright_magenta', 'qmin': 1, 'qmax': 3, 'affixes': 3, 'power': 2.5,
              'max_level': 1, 'price': 200},
-    'legendary': {'name': '传说', 'color': 'bright_yellow', 'qmin': 1, 'qmax': 3, 'affixes': 4, 'power': 3.5,
+    'legendary': {'name': '耀金', 'color': 'bright_yellow', 'qmin': 1, 'qmax': 3, 'affixes': 4, 'power': 3.5,
                   'max_level': 3, 'price': 420},
-    'god': {'name': '神器', 'color': 'bright_red', 'qmin': 2, 'qmax': 4, 'affixes': 5, 'power': 5.0,
+    'god': {'name': '紫晶', 'color': 'bright_red', 'qmin': 2, 'qmax': 4, 'affixes': 5, 'power': 5.0,
             'max_level': 5, 'price': 850},
-    'holy': {'name': '圣阶', 'color': 'bright_cyan', 'qmin': 3, 'qmax': 4, 'affixes': 6, 'power': 6.6,
-             'max_level': 7, 'price': 1800},
+    'holy': {'name': '神器', 'color': 'bright_cyan', 'qmin': 0, 'qmax': 4, 'affixes': 6, 'power': 6.6,
+             'max_level': 7, 'price': 5000, 'artifact': True},
 }
 
-# 铸造升级 (史诗 +1 / 传说 +3 / 神器 +5 / 圣阶 +7, 每级属性 +25%)
+# 铸造升级 (秘银 +1 / 耀金 +3 / 紫晶 +5 / 神器 +7, 每级属性 +25%)
 FORGE_LEVEL_BONUS = 0.25
 FORGE_BASE_COST = {'epic': 110, 'legendary': 200, 'god': 380, 'holy': 650}
+
+# ---------------- 神器 (artifact): 固定 5000 金币, 全抗性 + 神力增幅, 英雄后缀 ----------------
+ARTIFACT_TIER = 'holy'
+ARTIFACT_PRICE = 5000                     # 神器固定售价 (不随层数/强化变化)
+# 神器按品质分两级: 普通/优良/卓越 = 低级神器 (5 点), 完美/绝世 = 高级神器 (10 点)
+ARTIFACT_LOW_MAX_QUALITY = 2              # 品质下标 <= 2 (卓越) → 低级神器
+ARTIFACT_LOW_POINTS = 5                   # 低级神器: 全抗性 +5, 神力增幅 +5
+ARTIFACT_HIGH_POINTS = 10                 # 高级神器: 全抗性 +10, 神力增幅 +10
+ARTIFACT_ALL_RES = ARTIFACT_HIGH_POINTS   # 兼容旧常量 (高级神器的全抗性点数)
+ARTIFACT_DIVINE_AMP = ARTIFACT_HIGH_POINTS  # 兼容旧常量 (高级神器的神力增幅点数)
+ARTIFACT_MIN_DEPTH_LOW = 10               # 10 层及以上才会掉落 / 商店刷新低级神器
+ARTIFACT_MIN_DEPTH_HIGH = 20              # 20 层及以上才会掉落 / 商店刷新高级神器
+ARTIFACT_SUFFIXES = ('赫尔墨斯', '阿喀琉斯', '阿尔忒弥斯', '赫拉克勒斯', '珀尔修斯',
+                     '奥德修斯', '忒修斯', '伊阿宋', '阿特拉斯', '普罗米修斯')
+ARTIFACT_DEFAULT_NAME = '无名冒险者'      # 通关后神器后缀改为玩家署名 (留空时使用)
+# 限定职业的神器: 只能由对应职业系穿戴 (通用神器无此限制)
+ARTIFACT_CLASS_LABELS = {'warrior': '战士', 'mage': '法师', 'ranger': '游侠'}
+ARTIFACT_CLASS_CHOICES = tuple(ARTIFACT_CLASS_LABELS)
+ARTIFACT_CLASS_LIMIT_CHANCE = 0.5         # 生成神器时成为「限定职业」的概率 (其余为通用)
+# 不随强化等级缩放的神器属性
+FLAT_MOD_KEYS = ('all_res', 'divine_amp')
+
+# ---------------- 神化-献祭 (消耗一件神器换取永久奖励) ----------------
+# 低级神器: 随机属性 +15, 永久全抗性 +2, 神力增幅 +2, 一个技能 +5 级; 高级神器: +30 / +5 / +5 / 技能直接满级
+SACRIFICE_LOW = {'attr': 15, 'res': 2, 'amp': 2, 'skill_levels': 5}
+SACRIFICE_HIGH = {'attr': 30, 'res': 5, 'amp': 5, 'skill_levels': 'max'}
 
 # 各部位主属性 (白银·普通 基准值, 实际数值 = 基准 × 等阶强度 × 品质倍率 × 强化倍率)
 SLOT_MAIN_STATS = {
@@ -177,7 +207,7 @@ EQUIP_NAMES = {
         'shoes': ['虚空之靴', '神行战靴', '创世之靴'],
         'accessory': ['命运之环', '神格项链', '永恒印记'],
     },
-    # 圣阶 (隐藏等阶): 不在常规商店/掉落池中
+    # 神器 (隐藏等阶): 不在常规商店/掉落池中 (商店隐藏商品 / 20 层以上 Boss / 副本掉落)
     'holy': {
         'weapon': ['圣光之剑', '圣裁之刃', '圣言法杖', '创世权杖', '圣域战锤', '圣祈匕首'],
         'helmet': ['圣光王冠', '圣域头冠'],

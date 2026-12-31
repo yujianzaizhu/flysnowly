@@ -11,8 +11,9 @@ from ..config import (AUTHOR_SIGNATURE, BAG_CAPACITY, BESTIARY_PAGE_SIZE, HAZARD
                       LOG_LINES, MAP_H, MAP_W, MAX_DEPTH, MAX_SKILLS, POTION_STACK, SIDEBAR_W,
                       SKILL_CAT_LABELS, STAIRS, TOP_LOG_LINES, WALL)
 from ..data.classes import CLASSES
+from ..data.dungeons import DIVINE_BLOOM_GAIN, DUNGEONS
 from ..data.equipment import SETS, SLOT_LABELS, SLOTS
-from ..data.monsters import display_color
+from ..data.monsters import GRADES, MONSTER_SKILLS, display_color
 from ..data.shop import BUFF_POTION_KEYS, CONSUMABLES
 from ..data.skills import DMG_LABELS, ELEMENT_LABELS, SKILLS
 from ..systems import (equipment as equip_sys, leaderboard as board_sys, progression,
@@ -28,6 +29,7 @@ ITEM_STYLE = {
     'elixir': ('!', 'bright_green'),
     'buff_potion': ('!', 'bright_yellow'),
     'hidden_potion': ('!', 'bright_magenta'),
+    'portal': ('O', 'bright_magenta'),
 }
 
 BUFF_LABELS = {'atk_pct': '攻击', 'dmg_reduce': '减伤', 'atk': '攻击', 'df': '防御', 'crit': '暴击',
@@ -149,7 +151,7 @@ def _build_map_lines(game):
                 row.append(' ')
                 continue
             visible = pos in game.visible
-            if visible and pos in monster_at:
+            if visible and pos in monster_at and game.monster_revealed(monster_at[pos]):
                 m = monster_at[pos]
                 row.append(c(m.sym, display_color(m.grade, m.kind, m.color), bold=True))
             elif visible and pos in item_at:
@@ -345,7 +347,7 @@ def _shop_overlay_lines(ov, gold, depth):
                 desc += f'  需求: {item["req"]}'
             content.extend(_panel_text(desc, 'gray', width=MAP_W - 4, indent='      '))
     cost = shop_sys.refresh_cost(depth, ov['refreshes'])
-    left = shop_sys.refresh_remaining(ov['refreshes'])
+    left = shop_sys.refresh_remaining(ov['refreshes'], depth)
     refresh_txt = f'r.刷新({cost}金,余{left}次)' if left > 0 else 'r.刷新(已满)'
     content.append(c(f'  u.铸造 s.出售背包装备 {refresh_txt} q.离开', 'bright_white'))
     if ov.get('note'):
@@ -394,7 +396,7 @@ def _compare_overlay_lines(ov, player):
 
 def _bag_overlay_lines(ov, player):
     p = player
-    content = [c(f'* 背包 {p.bag_slots_used()}/{BAG_CAPACITY}   (数字键选择装备, i/q 关闭)',
+    content = [c(f'* 背包 {p.bag_slots_used()}/{BAG_CAPACITY}   (数字键选择装备, s 神化-献祭, i/q 关闭)',
                  'bright_yellow', bold=True)]
     stacks = p.bag_stacks()
     if stacks:
@@ -415,7 +417,7 @@ def _bag_overlay_lines(ov, player):
     if ov.get('note'):
         content.extend(_panel_text(ov['note'], 'bright_green', width=MAP_W - 4, indent='  '))
     return _paged_panel(content, ov,
-                        footer_key='p治疗 m法力 g闪避 f暴击 t狂暴 v铁壁 数字键装备 q 关闭')
+                        footer_key='p治疗 m法力 g闪避 f暴击 t狂暴 v铁壁 数字键装备 s神化 q 关闭')
 
 
 def _sell_overlay_lines(ov, player):
@@ -474,7 +476,10 @@ def _skill_block_lines(p, sid):
     if sk['type'] == 'active':
         label = skill_sys.skill_type_label(sk)
         cost = skill_sys.skill_cost(sid, lvl)
-        color, head = 'bright_cyan', f'  [主动·{label}] {sk["name"]} Lv.{lvl}/{top} (法力 {cost})'
+        cd = skill_sys.skill_cooldown(sid, lvl, top)
+        cd_txt = f'CD {cd}' if cd > 0 else '无冷却'
+        color, head = ('bright_cyan',
+                       f'  [主动·{label}] {sk["name"]} Lv.{lvl}/{top} (法力 {cost}, {cd_txt})')
     elif cat == 'heart':
         color, head = 'bright_magenta', f'  [{cat_label}] {sk["name"]} Lv.{lvl}/{top}'
     elif cat == 'capstone':
@@ -547,7 +552,7 @@ def _character_attributes_lines(game):
     cls_name = CLASSES[p.cls]['name'] if p.cls else '流浪者'
     basic = DMG_LABELS.get(p.basic_dmg_type, p.basic_dmg_type)
     lines = [
-        c(f'* 人物属性  Lv.{p.lvl} {cls_name}   第 {game.depth} 层   (a/d 翻页 c/q 返回)',
+        c(f'* 人物属性  Lv.{p.lvl} {cls_name}   第 {game.depth} 层  (a/d 翻页 c/q 返回 s神化)',
           'bright_yellow', bold=True),
         '  ' + _bar_line(p, width=12),
     ]
@@ -555,6 +560,11 @@ def _character_attributes_lines(game):
         f'力量 {p.attr("strength")}  敏捷 {p.attr("dexterity")}  智力 {p.attr("intellect")}',
         f'攻击 {p.atk}  法伤 {p.magic}  防御 {p.df}  普攻 {basic}·{p.attack_range}格',
     ]))
+    resist_row = (f'抗性 折射 {p.mod("refract_resist")}% 反射 {p.mod("reflect_resist")}% '
+                  f'技能闪避 {p.mod("skill_dodge")}% 真伤 +{p.mod("true_dmg_pct")}%')
+    if p.all_res() or p.divine_amp():
+        # 神器属性: 全抗性 (受伤/负面判定降低) 与 神力增幅 (伤害/判定/增益提升)
+        resist_row += f' 全抗性 {p.all_res()}% 神力增幅 {p.divine_amp()}%'
     lines.extend(_attr_group_lines('战斗', [
         f'暴击 {p.crit_chance}%  暴伤 +{p.mod("crit_mult")}%  命中 {p.hit_chance}%  '
         f'闪避 {p.dodge_chance}%',
@@ -562,8 +572,7 @@ def _character_attributes_lines(game):
         f'法术暴击 {p.mod("spell_crit")}%  技能暴击 {p.mod("skill_crit")}%',
         f'穿透 物理 {p.mod("phys_pen")}% 护甲 {p.mod("armor_pen")}% '
         f'法术 {p.mod("magic_pen")}% 元素 {p.mod("elem_pen")}%',
-        f'抗性 折射 {p.mod("refract_resist")}% 反射 {p.mod("reflect_resist")}% '
-        f'技能闪避 {p.mod("skill_dodge")}% 真伤 +{p.mod("true_dmg_pct")}%',
+        resist_row,
     ]))
     lines.extend(_attr_group_lines('进度', [
         f'技能栏 {progression.skill_slots_used(p)}/{progression.skill_cap(p)}  '
@@ -603,7 +612,7 @@ def _character_skill_lines(game):
 
 def _character_equipment_lines(game):
     p = game.player
-    lines = [c('  装备 (第 2 页起, a/d 翻页; 数字键选择背包装备替换):', 'bright_white', bold=True)]
+    lines = [c('  装备 (第 2 页起 a/d 翻页, 数字键替换背包装备, s 神化-献祭):', 'bright_white', bold=True)]
     for slot, label in SLOTS:
         item = p.equipment.get(slot)
         if item is None:
@@ -613,8 +622,9 @@ def _character_equipment_lines(game):
             head = f'{label}: {equip_sys.full_name(item)}'
             if equip_sys.req_text(item):
                 head += f' (需 {equip_sys.req_text(item)})'
-            for line in _wrap_items(head + ' - ', mods, MAP_W - 4,
-                                    indent='    ', cont_indent='      '):
+            for line in _panel_text(head, 'bright_cyan', width=MAP_W - 4, indent='    '):
+                lines.append(line)
+            for line in _wrap_items('', mods, MAP_W - 4, indent='      ', cont_indent='        '):
                 lines.append(c(line, 'bright_cyan'))
     set_lines = equip_sys.set_summary_lines(p)
     if set_lines:
@@ -708,10 +718,156 @@ def _bestiary_overlay_lines(game):
     return _panel_lines([header] + pages[page])
 
 
+def _portal_overlay_lines(ov):
+    """副本传送门面板: 询问是否进入副本。"""
+    info = DUNGEONS.get(ov.get('dungeon'))
+    name = info['name'] if info else '副本'
+    content = [
+        c(f'* 传送门: 通往【{name}】  (1 进入 / 2 暂不进入)', 'bright_magenta', bold=True),
+    ]
+    if info:
+        content.extend(_panel_text(info['desc'], 'bright_white', width=MAP_W - 4, indent='  '))
+        content.extend(_panel_text(f'入口层数: 第 {info["floor"]} 层', 'gray', width=MAP_W - 4,
+                                   indent='  '))
+    content.extend(_panel_text('副本为两层地图, 没有商店; 第 2 层的楼梯 (>) 是出口, 可提前离开。',
+                               'bright_white', width=MAP_W - 4, indent='  '))
+    content.extend(_panel_text('击败第 2 层全部首领即通关副本, 通关后传送门消失; 副本经验与金币减半。',
+                               'bright_white', width=MAP_W - 4, indent='  '))
+    content.append(c('  1. 进入副本 (第 1 层)', 'bright_green', bold=True))
+    content.append(c('  2. 暂不进入 (传送门留在脚下, 走开再踩上来可再次进入)', 'bright_white'))
+    if ov.get('note'):
+        content.extend(_panel_text(ov['note'], 'bright_red', width=MAP_W - 4, indent='  '))
+    return _panel_lines(content)
+
+
+def _sacrifice_overlay_lines(game):
+    """神化-献祭面板: 先选神器, 再选要升级的技能。"""
+    ov = game.overlay
+    p = game.player
+    content = [c('* 神化-献祭 (神器会被消耗, 换取永久奖励)   a/d 翻页 q 取消', 'bright_yellow', bold=True)]
+    if ov.get('stage') == 'item':
+        arts = game._owned_artifacts()
+        equipped = {id(it) for it in p.equipment.values()}
+        content.extend(_panel_text('请选择要献祭的神器 (数字键, 0 = 第 10 个):', 'bright_white',
+                                   width=MAP_W - 4, indent='  '))
+        for i, item in enumerate(arts, 1):
+            info = equip_sys.sacrifice_info(item)
+            head = f'  {_slot_key(i)}. {equip_sys.full_name(item)}'
+            if id(item) in equipped:
+                head += ' (已穿戴)'
+            content.append(c(head, 'bright_cyan', bold=True))
+            lv_txt = ('技能直接满级' if info['skill_levels'] == 'max'
+                      else f'技能 +{info["skill_levels"]} 级')
+            reward = (f'献祭可得: 随机属性 +{info["attr"]}, 永久全抗性 +{info["res"]}, '
+                      f'神力增幅 +{info["amp"]}, {lv_txt}, 状态全满')
+            content.extend(_panel_text(reward, 'gray', width=MAP_W - 4, indent='        '))
+    else:
+        arts = game._owned_artifacts()
+        picked = ov.get('picked')
+        item = arts[picked] if picked is not None and 0 <= picked < len(arts) else None
+        if item is not None:
+            info = equip_sys.sacrifice_info(item)
+            up = '直接满级' if info['skill_levels'] == 'max' else f'+{info["skill_levels"]} 级'
+            content.append(c(f'  已选神器: {equip_sys.full_name(item)}  (技能 {up})', 'bright_cyan',
+                             bold=True))
+        content.extend(_panel_text('请选择要升级的技能 (数字键, 0 = 第 10 个, b 返回上一步):',
+                                   'bright_white', width=MAP_W - 4, indent='  '))
+        for i, sid in enumerate(game._sacrifice_skill_options(), 1):
+            sk = SKILLS[sid]
+            lvl = progression.skill_level(p, sid)
+            top = progression.max_skill_level(sid, p)
+            content.append(c(f'  {_slot_key(i)}. {sk["name"]} Lv.{lvl}/{top}', 'bright_green',
+                             bold=True))
+    if ov.get('note'):
+        content.extend(_panel_text(ov['note'], 'bright_red', width=MAP_W - 4, indent='  '))
+    return _paged_panel(content, ov, footer_key='数字键选择 a/d 翻页 q 取消')
+
+
+def _monster_traits_text(m):
+    """副本情报面板中单个怪物的特性摘要。"""
+    parts = [f'技能等级 Lv.{m.skill_level}']
+    if m.all_res:
+        parts.append(f'全抗性 {m.all_res}')
+    if m.divine_amp:
+        parts.append(f'神力增幅 {m.divine_amp}')
+    if m.divine_bloom:
+        parts.append(f'神性绽放 ×{m.divine_bloom}')
+    if m.stealth:
+        parts.append('隐身 (攻击范围内才显身)')
+    if m.revives:
+        parts.append(f'复活 ×{m.revives}')
+    if m.attack_range > 1:
+        parts.append(f'攻击距离 {m.attack_range} 格')
+    if m.patrol_radius > 0:
+        parts.append(f'区域内游荡 (半径 {m.patrol_radius}, 警戒=视野)')
+    return ', '.join(parts)
+
+
+def _monster_skill_names(m):
+    """副本情报面板中怪物的技能名列表 (主动/被动)。"""
+    names = []
+    seen = set()
+    for ab in m.abilities:
+        sid = ab.get('id')
+        sk = MONSTER_SKILLS.get(sid)
+        if not sk or sid in seen:
+            continue
+        seen.add(sid)
+        names.append(f'{sk["name"]}({"主动" if sk["type"] == "active" else "被动"})')
+    return names
+
+
+def _dungeon_info_overlay_lines(game):
+    """进入副本时显示的「副本内部敌人信息」面板。"""
+    ov = game.overlay
+    d = game.dungeon or {}
+    info = DUNGEONS.get(d.get('id'), {})
+    layer = d.get('layer', 1)
+    content = [
+        c(f'* 副本【{info.get("name", "副本")}】第 {layer}/2 层 敌人情报 '
+          f'(a/d 翻页, 其它键继续)', 'bright_yellow', bold=True),
+    ]
+    content.extend(_panel_text(info.get('desc', ''), 'cyan', width=MAP_W - 4, indent='  '))
+    groups = {}
+    for m in game.monsters:
+        entry = groups.setdefault(m.name, {'count': 0, 'm': m})
+        entry['count'] += 1
+    for i, (name, entry) in enumerate(groups.items(), 1):
+        m = entry['m']
+        grade = GRADES.get(m.grade, {}).get('label', '')
+        head = (f'  {i}. {name} ×{entry["count"]} [{grade}] '
+                f'生命 {m.max_hp} 攻 {m.atk} 防 {m.df} 经验 {m.xp}')
+        content.append(c(head, 'bright_cyan', bold=True))
+        content.extend(_panel_text('特性: ' + _monster_traits_text(m), 'gray', width=MAP_W - 4,
+                                   indent='       '))
+        skills = _monster_skill_names(m)
+        if skills:
+            content.extend(_panel_text('技能: ' + ', '.join(skills), 'gray', width=MAP_W - 4,
+                                       indent='       '))
+    if d.get('id') == 'fallen_field':
+        content.extend(_panel_text(
+            '神性绽放: 每击败一个首领, 同层其余首领永久获得 全抗性/神力增幅 '
+            f'+{DIVINE_BLOOM_GAIN[1]} (第 1 层) / +{DIVINE_BLOOM_GAIN[2]} (第 2 层) 并回复一半生命; '
+            '首领随机在区域内游荡, 警戒范围 = 视野范围。',
+            'bright_magenta', width=MAP_W - 4, indent='  '))
+    content.extend(_panel_text(
+        '副本没有商店, 第 2 层的楼梯是出口可提前离开; 副本怪物经验与金币减半; 击败第 2 层全部首领即通关。',
+        'gray', width=MAP_W - 4, indent='  '))
+    if ov.get('note'):
+        content.extend(_panel_text(ov['note'], 'bright_red', width=MAP_W - 4, indent='  '))
+    return _paged_panel(content, ov, footer_key='a/d 翻页 其它键继续')
+
+
 def _build_overlay_lines(game):
     ov = game.overlay
     if ov['type'] == 'class':
         return _class_overlay_lines(ov)
+    if ov['type'] == 'portal':
+        return _portal_overlay_lines(ov)
+    if ov['type'] == 'sacrifice':
+        return _sacrifice_overlay_lines(game)
+    if ov['type'] == 'dungeon_info':
+        return _dungeon_info_overlay_lines(game)
     if ov['type'] == 'skill':
         return _skill_overlay_lines(ov, game.player.gold)
     if ov['type'] == 'replace':
@@ -733,11 +889,19 @@ def _build_overlay_lines(game):
     return _shop_overlay_lines(ov, game.player.gold, game.depth)
 
 
+def _depth_label(game):
+    """深度显示: 普通层为 '深度 N/30', 副本中附带副本名与层数。"""
+    if game.dungeon:
+        info = DUNGEONS.get(game.dungeon.get('id'), {})
+        return f'{info.get("name", "副本")} {game.dungeon.get("layer", 1)}/2'
+    return f'深度 {game.depth}/{MAX_DEPTH}'
+
+
 def _status_lines(game):
     p = game.player
     cls_name, cls_color = (CLASSES[p.cls]['name'], CLASSES[p.cls]['color']) if p.cls else ('流浪者', 'gray')
     line1 = ' '.join([
-        c(f'深度 {game.depth}/{MAX_DEPTH}', 'cyan', bold=True),
+        c(_depth_label(game), 'cyan', bold=True),
         c(f'Lv.{p.lvl}', 'bright_yellow', bold=True),
         c(cls_name, cls_color, bold=True),
         _bar_line(p, width=8, gap=' '),
@@ -786,9 +950,11 @@ def _skill_lines(game):
         sk = SKILLS[sid]
         lvl = progression.skill_level(p, sid)
         cost = skill_sys.skill_cost(sid, lvl)
-        color = 'bright_cyan' if p.mp >= cost else 'gray'
+        cd_left = p.skill_cooldowns.get(sid, 0)
+        color = 'bright_cyan' if (p.mp >= cost and cd_left <= 0) else 'gray'
         sep = '  ' if items else ''
-        items.append((f'{sep}[{_slot_key(i)}]{sk["name"]}({cost})Lv{lvl}', color, False))
+        cd_txt = f' CD{cd_left}' if cd_left > 0 else ''
+        items.append((f'{sep}[{_slot_key(i)}]{sk["name"]}({cost})Lv{lvl}{cd_txt}', color, False))
     passives = [f'{SKILLS[sid]["name"]}({progression.skill_level(p, sid)})' for sid in p.passive_skills()]
     if passives:
         prefix = '  被动: ' if items else '被动: '
@@ -816,7 +982,8 @@ def _monster_hp_lines(game):
     p = game.player
     if not p.mod('see_monster_hp'):
         return []
-    vis = sorted((m for m in game.monsters if (m.x, m.y) in game.visible),
+    vis = sorted((m for m in game.monsters
+                  if (m.x, m.y) in game.visible and game.monster_revealed(m)),
                  key=lambda m: max(abs(m.x - p.x), abs(m.y - p.y)))
     if not vis:
         return []
@@ -900,7 +1067,7 @@ def _sidebar_status_lines(game, inner):
     p = game.player
     cls_name, cls_color = (CLASSES[p.cls]['name'], CLASSES[p.cls]['color']) if p.cls else ('流浪者', 'gray')
     lines = [
-        c(f'深度 {game.depth}/{MAX_DEPTH}', 'cyan', bold=True) + c(f'  Lv.{p.lvl}  ', 'bright_yellow', bold=True)
+        c(_depth_label(game), 'cyan', bold=True) + c(f'  Lv.{p.lvl}  ', 'bright_yellow', bold=True)
         + c(cls_name, cls_color, bold=True),
         c(f'力 {p.attr("strength")}  敏 {p.attr("dexterity")}  智 {p.attr("intellect")}', 'bright_white'),
         _sidebar_bars(p),
@@ -1043,14 +1210,20 @@ def render_title():
         '        主属性还会提供命中, 用于抵消怪物的闪避',
         '  伤害: 物理 / 法术 / 真实 三种类型; 怪物有物理抗性、魔免、元素抗性、折射、反射等',
         '        可用 穿透/折射抵抗/反射抵抗 类技能与 碎甲 类技能对抗怪物抗性',
-        '  装备: 6 个部位各 1 件; 等阶 白银/黄金/史诗/传说/神器/圣阶(隐藏); 属性生成时随机浮动',
+        '  装备: 6 个部位各 1 件; 等阶 白银/黄金/秘银/耀金/紫晶/神器(隐藏); 数值均为 0.5 的整倍数',
         '        越高等阶/品质/强化, 对主属性要求越高; 武器按种类要求不同属性',
         '        换装前会与当前装备对比; 不换的装备进背包, 多余的丢弃或在商店出售(半价)',
         '        可在属性面板装备页按数字键选择背包装备替换',
         '        套装(炎龙/磐石/疾风/奥术/夜影): 集齐 2/4/5 件触发额外属性与特殊效果',
+        '  神器: 固定 5000 金币; 低级神器 (普通/优良/卓越) +5 全抗性与 +5 神力增幅,',
+        '        高级神器 (完美/绝世) +10/+10; 10 层起出现低级神器, 20 层起出现高级神器;',
+        '        拥有英雄后缀, 分通用/限定职业两种, 通关后身上装备的神器改为玩家署名',
+        '        (遗失战场的专属职业神器保持英雄之名); 按 s 可神化-献祭: 消耗神器换随机属性、',
+        '        永久全抗性/神力增幅与技能升级 (低级 +5 级 / 高级满级), 并回满状态',
         '  升级: 5/12/20 级转职 (每次五选一, 学 2 个技能, 技能栏满可替换); 技能栏 10 个, 技能最高 10 级',
         '        转职后升级属性点更偏向本职业主属性 (战士力量/游侠敏捷/法师智力)',
         '  技能: 达到 3/6/9 级会产生质变 (新词条或延长持续/范围), 同时法力消耗也会提高',
+        '        主动技能有冷却: 低级 1 回合 / 高级 2 回合 / 终级 3 回合, 满级后各 -1 回合',
         '        三转 (20 级) 自动获得本系满层职业技能 (不占技能栏, 不可遗忘), 需熟练度 + 大量金币在商店升级',
         '  暴击: 暴击率上限 60%; 技能暴击伤害加成只有普通攻击的一半',
         '  职业: 5 级转职自动获得本命被动(战士/游侠/法师)并赠送视野(法师 +100%)',
@@ -1065,13 +1238,20 @@ def render_title():
         '        远程怪会走位后撤, 近战怪发现后会加速包围; 领主/Boss 会召集同族围攻与持续召唤',
         '        高层怪物射程/视野更强, 会削弱/永久吸取属性/多条命/亡语/酸液地形(限时)',
         '        每 3 层有道中 Boss, Boss 有各自抗性(克制近战/法术/远程), 30 层为魔王',
-        '  商店: 商品按 技能→药剂→装备 排列; 有 ≤5% 概率出现隐藏商品 (圣阶装备/隐藏技能/隐藏药剂)',
-        '  探索: 每层行动回合有上限, 超时会流失生命与法力; 商店每层最多刷新 15 次',
+        '        魔王拥有【魔王之心】: 所有伤害附带 30% 致死判定 + 10 全抗性 + 10 神力增幅',
+        '  副本: 10/15/20/25 层的副本守门人被击败后掉落传送门 (踩上去选择是否进入):',
+        '        亡灵古牢 / 灵魂之森 / 巨龙巢穴 / 遗失战场; 两层大地图, 无商店, 第 2 层楼梯是出口',
+        '        副本怪物为 种族(亡灵/精灵/巨龙) + 职业(弓手/刺客/法师/骑兵/战士), 刺客会隐身',
+        '        遗失战场: 堕落·泰坦 ×10 (泰坦种族技能) 与 魔化·传奇英雄 ×6 (传奇之心 + 传奇职业技能)',
+        '        遗失战场首领在区域内游荡 (警戒=视野); 同层每陨落一个首领, 其余首领神性绽放:',
+        '        全抗性/神力增幅 +2 (第 1 层) / +5 (第 2 层) 并回复一半生命; 进入副本会先显示敌人情报',
+        '  商店: 商品按 技能→药剂→装备 排列; 隐藏商品 (神器装备/隐藏技能/隐藏药剂) 概率随层数提升 (30 层 2%)',
+        '  探索: 每层行动回合有上限, 超时会流失生命与法力; 商店每层最多刷新次数 = 层数 (1~30 次)',
         '  存档: 每次进入新的一层 / 退出时自动存档, 下次启动可选择继续',
         '',
-        '  图例: @ 你  & 商人  > 楼梯(探索后常亮)  ~ 酸液(限时)   r/b/g/x/s/o/G/w/T/d 怪物',
+        '  图例: @ 你  & 商人  > 楼梯(探索后常亮)  O 传送门  ~ 酸液(限时)   r/b/g/x/s/o/G/w/T/d 怪物',
         '        怪物颜色代表难度: 本色=普通 亮青=精英 亮黄=头领 亮红=领主/Boss 亮紫=隐藏Boss',
-        '        ! 药水  ? 法力药水  $ 金币  / 装备  C/L/W/P/D Boss',
+        '        ! 药水  ? 法力药水  $ 金币  / 装备  C/L/W/P/D/G/T/L Boss 与副本怪物',
         '',
         '  ' + c('按任意键开始 (Ctrl+Q 退出)', 'bright_green'),
     ]

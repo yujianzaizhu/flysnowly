@@ -80,6 +80,12 @@ class Level:
     is_final: bool = False
     mid_boss: Monster = None
     hidden_boss: Monster = None
+    gatekeeper: Monster = None
+    # 副本层 (is_dungeon=True): dungeon_id 为副本 id, layer 为 1/2
+    is_dungeon: bool = False
+    dungeon_id: str = ''
+    layer: int = 0
+    dungeon_info: str = ''
 
 
 def generate_level(rng, depth, owned_names=()):
@@ -247,9 +253,14 @@ def make_boss(rng, spec, depth, x, y, kind):
             setattr(m, key, getattr(m, key, 0) + value)
     for aid in spec.get('abilities', ()):
         ab = MONSTER_SKILLS.get(aid)
-        if ab and ab['type'] == 'active':
+        if not ab:
+            continue
+        if ab['type'] == 'active':
             scaled = scale_monster_active(aid, depth) or ab
             m.abilities.append({'id': aid, **scaled})
+        else:
+            # 被动技能 (如 魔王之心): 直接叠加到怪物属性
+            _apply_monster_skills(m, (aid,), depth)
     enr = spec.get('enrage')
     if enr:
         m.enrage_pct, m.enrage_atk_pct = enr
@@ -272,7 +283,10 @@ def spawn_summon(rng, template_name, depth, x, y):
 
 
 def _apply_monster_skills(m, skill_ids, depth):
-    """套用怪物技能: 被动按技能等级 (Lv.1~Lv.30) 缩放后叠加, 主动按等级缩放数值。"""
+    """套用怪物技能: 被动按技能等级 (Lv.1~Lv.30) 缩放后叠加, 主动按等级缩放数值。
+
+    被动技能也会记入 m.abilities (没有 kind, 怪物行动时会被跳过), 以便图鉴与界面展示。
+    """
     lvl = monster_skill_level(depth)
     for sid in skill_ids:
         sk = MONSTER_SKILLS.get(sid)
@@ -286,6 +300,7 @@ def _apply_monster_skills(m, skill_ids, depth):
                     m.attack_range += value
                 else:
                     setattr(m, key, getattr(m, key, 0) + value)
+            m.abilities.append({'id': sid, **sk})
         else:
             scaled = scale_monster_active(sid, lvl) or sk
             m.abilities.append({'id': sid, **scaled})

@@ -29,8 +29,9 @@ class EquipmentRulesTest(unittest.TestCase):
                 self.assertGreaterEqual(qi, info['qmin'], tier)
                 self.assertLessEqual(qi, info['qmax'], tier)
                 self.assertIn(item['slot'], ('weapon', 'helmet', 'armor', 'pants', 'shoes', 'accessory'))
-                # 主属性 1 条 + 附加词缀 affixes 条
-                self.assertEqual(len(item['mods']), 1 + info['affixes'], tier)
+                # 主属性 1 条 + 附加词缀 affixes 条 (神器额外固定 全抗性 + 神力增幅 2 条)
+                extra = 2 if info.get('artifact') else 0
+                self.assertEqual(len(item['mods']), 1 + info['affixes'] + extra, tier)
                 self.assertEqual(item['max_level'], info['max_level'])
 
     def test_quality_multiplier_increases_values(self):
@@ -48,7 +49,7 @@ class EquipmentRulesTest(unittest.TestCase):
         self.assertEqual(item['mods']['atk'], 10)
         item['level'] = 1
         equip_sys.recalc(item)
-        self.assertEqual(item['mods']['atk'], 12)
+        self.assertEqual(item['mods']['atk'], 12.5)   # 10 × 1.25, 取 0.5 的整倍数
         item['level'] = 2
         equip_sys.recalc(item)
         self.assertEqual(item['mods']['atk'], 15)
@@ -83,10 +84,10 @@ class EquipmentRulesTest(unittest.TestCase):
         self.assertTrue(equip_sys.can_forge(epic))
         self.assertTrue(equip_sys.apply_forge(p, epic))
         self.assertEqual(epic['level'], 1)
-        self.assertFalse(equip_sys.can_forge(epic))   # 史诗最多 +1
+        self.assertFalse(equip_sys.can_forge(epic))   # 秘银最多 +1
         self.assertFalse(equip_sys.apply_forge(p, epic))
-        self.assertEqual(epic['mods']['atk'], 12)
-        self.assertEqual(p.mods['atk'], 12)
+        self.assertEqual(epic['mods']['atk'], 12.5)   # 10 × 1.25 (0.5 的整倍数)
+        self.assertEqual(p.mods['atk'], 12.5)
 
         god = _item(tier='god', name='神器剑', base={'atk': 10})
         equip_sys.equip_item(p, god)

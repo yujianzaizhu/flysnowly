@@ -8,20 +8,22 @@
     - 10 级后: 额外出售 1 个"技能升级"商品 (占用一个商品位)
     - 药水/药剂: 固定治疗药水, 层数越高额外种类越多 (法力/属性药剂/增益药剂), 其余为装备
     - 装备等阶与价格随层数提升; 装备属性在生成时随机浮动 (每次都不一样)
-    - 隐藏商品: 每次生成库存有 SHOP_HIDDEN_CHANCE (5%) 的总概率出现 1 件隐藏商品:
-      圣阶装备 (属性与可锻造层数都高于神器) / 隐藏技能 / 隐藏药剂, 标注 [隐藏]
-    - 商店额外提供"铸造升级"选项 (u): 史诗 +1, 传说 +3, 神器 +5, 圣阶 +7
-    - 刷新商品 (r) 花金币重新生成整批库存, 每层商店最多刷新 MAX_SHOP_REFRESHES (15) 次
+    - 隐藏商品: 每次生成库存按层数有概率出现 1 件隐藏商品 (30 层 2%):
+      神器装备 (固定 5000 金币) / 隐藏技能 / 隐藏药剂, 标注 [隐藏]
+    - 商店额外提供"铸造升级"选项 (u): 秘银 +1, 耀金 +3, 紫晶 +5, 神器 +7
+    - 刷新商品 (r) 花金币重新生成整批库存, 每层最多刷新次数 = 层数 (1 层 1 次 ... 30 层 30 次)
     - 购买装备替换下旧装备时, 旧装备按其价值的一半折算金币返还
     - 购买装备受属性需求限制: 不满足时买下直接进背包 (背包满则折价卖出), 不自动穿上
     - 药水/药剂受背包限制: 每种占 1 格, 每格最多 POTION_STACK (10) 个
     - 地面捡到药水但背包放不下时, 自动按商店价的一半折价卖出 (potion_sell_value)
 """
 
-from ..config import (BAG_CAPACITY, HIDDEN_SKILL_LEVEL, MAX_SHOP_REFRESHES, POTION_STACK,
-                      SHOP_HIDDEN_CHANCE, SHOP_REFRESH_BASE)
+from ..config import (BAG_CAPACITY, HIDDEN_SKILL_LEVEL, POTION_STACK, SHOP_REFRESH_BASE,
+                      shop_hidden_chance, shop_refresh_limit)
 from ..data.attributes import ATTR_LABELS
-from ..data.shop import BUFF_POTIONS, CONSUMABLES, ELIXIR_BY_TIER, HIDDEN_POTIONS
+from ..data.equipment import ARTIFACT_MIN_DEPTH_HIGH, ARTIFACT_MIN_DEPTH_LOW
+from ..data.shop import (BUFF_POTIONS, CONSUMABLES, ELIXIR_BY_TIER, ELIXIR_DROP_TIER_DEPTHS,
+                         HIDDEN_POTIONS)
 from ..data.skills import HIDDEN_SKILLS, SKILLS
 from . import capstone
 from . import equipment as equip_sys
@@ -45,13 +47,13 @@ def refresh_cost(depth, refreshes):
     return SHOP_REFRESH_BASE + depth * 2 + 8 * refreshes
 
 
-def can_refresh(refreshes):
-    """该商店是否还能刷新 (每层最多刷新 MAX_SHOP_REFRESHES 次)。"""
-    return refreshes < MAX_SHOP_REFRESHES
+def can_refresh(refreshes, depth=1):
+    """该商店是否还能刷新 (每层最多刷新次数 = 层数, 1 层 1 次 ... 30 层 30 次)。"""
+    return refreshes < shop_refresh_limit(depth)
 
 
-def refresh_remaining(refreshes):
-    return max(0, MAX_SHOP_REFRESHES - refreshes)
+def refresh_remaining(refreshes, depth=1):
+    return max(0, shop_refresh_limit(depth) - refreshes)
 
 
 def consumable_price(cid, depth):
@@ -138,10 +140,11 @@ def _add_capstone_item(stock, player, depth):
     return False
 
 
-def _add_equipment_item(stock, player, depth, rng, tier=None, hidden=False):
+def _add_equipment_item(stock, player, depth, rng, tier=None, hidden=False, artifact_grade=None):
     used = equip_sys.owned_names(player) | {it['item']['name'] for it in stock
                                             if it['kind'] == 'equipment'}
-    item = equip_sys.generate_equipment(rng, depth, tier=tier, exclude_names=used)
+    item = equip_sys.generate_equipment(rng, depth, tier=tier, exclude_names=used,
+                                        artifact_grade=artifact_grade)
     if item is None:
         return False
     entry = {'kind': 'equipment', 'item': item, 'name': equip_sys.full_name(item),
@@ -166,6 +169,15 @@ def consumable_item(cid, depth, hidden=False):
     if hidden:
         entry['hidden'] = True
     return entry
+
+
+def drop_elixir_id(rng, depth):
+    """必定掉落的永久属性药剂 id (按层数选档: 12 层以下低级, 22 层以下中级, 其余高级)。"""
+    tier = 'low'
+    for t, min_depth in ELIXIR_DROP_TIER_DEPTHS:
+        if depth >= min_depth:
+            tier = t
+    return rng.choice(ELIXIR_BY_TIER[tier])['id']
 
 
 def drop_consumable_item(cid, depth):
@@ -201,12 +213,19 @@ def _roll_shop_consumable(rng, depth, exclude=()):
 
 
 def _add_hidden_item(stock, player, depth, rng):
-    """隐藏商品 (总概率 ≤5%): 圣阶装备 / 隐藏技能 / 隐藏药剂。"""
+    """隐藏商品 (概率随层数提升, 30 层 2%): 神器装备 / 隐藏技能 / 隐藏药剂。
+
+    神器: 10 层及以上才会刷新 (10~19 层为低级神器, 20 层及以上为高级神器); 10 层前只可能是隐藏技能/药剂。
+    """
     choices, weights = ['equipment', 'skill', 'potion'], [0.45, 0.35, 0.20]
+    if depth < ARTIFACT_MIN_DEPTH_LOW:
+        choices, weights = ['skill', 'potion'], [0.6, 0.4]
     kind = rng.choices(choices, weights=weights)[0]
     entry = None
     if kind == 'equipment':
-        if _add_equipment_item(stock, player, depth, rng, tier='holy', hidden=True):
+        grade = 'high' if depth >= ARTIFACT_MIN_DEPTH_HIGH else 'low'
+        if _add_equipment_item(stock, player, depth, rng, tier='holy', hidden=True,
+                               artifact_grade=grade):
             entry = stock.pop()
     elif kind == 'skill':
         if player.lvl >= HIDDEN_SKILL_LEVEL and player.cls:
@@ -270,8 +289,8 @@ def generate_stock(player, depth, rng):
             used_cids.add(cid)
             stock.append(consumable_item(cid, depth))
 
-    # ---- 隐藏商品 (≤5%) ----
-    if depth >= 3 and rng.random() < SHOP_HIDDEN_CHANCE:
+    # ---- 隐藏商品 (概率随层数提升, 30 层 2%) ----
+    if depth >= 3 and rng.random() < shop_hidden_chance(depth):
         _add_hidden_item(stock, player, depth, rng)
 
     # 排序: 技能 → 药水/药剂 → 装备 (同类保持生成顺序)

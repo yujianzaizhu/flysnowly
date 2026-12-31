@@ -12,6 +12,7 @@
 
 from ..config import (HAZARD_TURNS, MAX_DEPTH, MONSTER_ACTIVE_LEVEL_GROWTH,
                       MONSTER_SKILL_LEVEL_GROWTH, MONSTER_SKILL_MAX_LEVEL)
+from .dungeons import DUNGEON_MONSTER_SKILLS
 
 # 怪物强度随层数增长 (幂函数曲线: 与玩家等级/属性/装备的成长曲线匹配)
 # 生命/攻击/经验/金币 的基准值按层数换算, 再乘上物种倍率与等阶倍率。
@@ -253,7 +254,13 @@ MONSTER_SKILLS = {
     'phys_refract': {'name': '物理折射', 'type': 'passive', 'phys_refract': 2,
                      'desc': '物理折射: 攻击距离每多 1 格, 物理伤害进一步降低'},
     'physical_ward': {'name': '物理抗性', 'type': 'passive', 'phys_res': 4, 'desc': '受到的物理伤害降低'},
+    # ---- 魔王 / 副本怪物: 全抗性 / 神力增幅 / 致死判定 (数值不随技能等级缩放) ----
+    'archdemon_heart': {'name': '魔王之心', 'type': 'passive', 'all_res': 10, 'divine_amp': 10,
+                        'execute_chance': 30,
+                        'desc': '所有伤害附带 30% 致死判定, 且拥有 10 点全抗性与 10 点神力增幅'},
 }
+# 副本怪物技能 (种族 / 职业 / 泰坦 / 传奇之心 / 传奇职业技能等)
+MONSTER_SKILLS.update(DUNGEON_MONSTER_SKILLS)
 
 # ---------------- 怪物技能等级 (Lv.1 ~ Lv.30) ----------------
 # 怪物技能等级 = 所在层数 (封顶 30)。被动数值按等级线性成长:
@@ -261,11 +268,15 @@ MONSTER_SKILLS = {
 # 并且每 10 级获得一层额外增强: Lv10 暴击伤害额外 -10%, Lv20 技能伤害额外 -20%, Lv30 全伤害额外 -10%
 MONSTER_SKILL_PASSIVE_FIELDS = ('dodge', 'crit', 'lifesteal', 'regen', 'dmg_reduce', 'atk_pct',
                                 'df', 'phys_res', 'magic_res', 'elem_res', 'crit_res', 'heal_res',
-                                'ranged_dodge', 'phys_refract', 'magic_refract', 'magic_reflect')
+                                'ranged_dodge', 'phys_refract', 'magic_refract', 'magic_reflect',
+                                'all_res', 'divine_amp', 'execute_chance')
+# 固定数值字段 (不随技能等级缩放): 全抗性 / 神力增幅 / 致死判定
+MONSTER_SKILL_FLAT_FIELDS = ('all_res', 'divine_amp', 'execute_chance')
 MONSTER_SKILL_PASSIVE_CAPS = {
     'dodge': 25, 'crit': 25, 'lifesteal': 25, 'regen': 9, 'dmg_reduce': 40, 'atk_pct': 35,
     'df': 5, 'phys_res': 50, 'magic_res': 50, 'elem_res': 50, 'crit_res': 45, 'heal_res': 45,
     'ranged_dodge': 35, 'phys_refract': 18, 'magic_refract': 18, 'magic_reflect': 30,
+    'all_res': 50, 'divine_amp': 50, 'execute_chance': 100,
 }
 # 每 10 级额外增强 (按等级阈值累计)
 MONSTER_SKILL_ENHANCEMENTS = [
@@ -283,6 +294,9 @@ _MONSTER_PASSIVE_TEXT = {
     'phys_refract': '物理折射: 攻击距离每多 1 格, 物理伤害 -{v}%',
     'magic_refract': '魔法折射: 施法距离每多 1 格, 法术伤害 -{v}%',
     'magic_reflect': '{v}% 概率反射 30% 的法术伤害',
+    'all_res': '全抗性 {v} (受到的所有伤害 -{v}%, 负面判定几率 -{v} 百分点)',
+    'divine_amp': '神力增幅 {v} (伤害 +{v}%, 判定几率 +{v} 百分点, 增益效果/持续 +{v}%)',
+    'execute_chance': '每次造成伤害有 {v}% 概率触发致死判定',
 }
 
 
@@ -307,6 +321,9 @@ def scale_monster_passive(sid, level):
     for key in MONSTER_SKILL_PASSIVE_FIELDS:
         base = sk.get(key, 0)
         if not base:
+            continue
+        if key in MONSTER_SKILL_FLAT_FIELDS:
+            out[key] = int(base)          # 全抗性 / 神力增幅 / 致死判定: 固定数值, 不随等级成长
             continue
         value = int(round(base * factor))
         value = max(1, min(MONSTER_SKILL_PASSIVE_CAPS.get(key, 999), value))
@@ -596,12 +613,14 @@ _HIDDEN_BOSS_BASE = {'name': '幻影刺客', 'sym': 'P', 'color': 'bright_magent
                      'drop_skill': 'race_shadow', 'desc': '隐藏在暗处的刺客, 高闪避高暴击'}
 # 最终 boss (第 30 层)
 _FINAL_BOSS_BASE = {'name': '魔王', 'sym': 'D', 'color': 'bright_red', 'base_depth': MAX_DEPTH,
-                    'df': 8, 'abilities': ['crush', 'curse', 'demon_rage', 'mana_burn'],
+                    'df': 8, 'abilities': ['crush', 'curse', 'demon_rage', 'mana_burn',
+                                           'archdemon_heart'],
                     'passive': {'dmg_reduce': 15, 'lifesteal': 20}, 'profile': 'final',
                     'enrage': (0.5, 35),
                     'summons': [{'pct': 0.66, 'templates': ['深渊恶魔'], 'count': 2},
                                 {'pct': 0.33, 'templates': ['暗影法师'], 'count': 2}],
-                    'drop_skill': 'race_demon', 'desc': '地牢的统治者, 兼具多种抗性并会召唤大军'}
+                    'drop_skill': 'race_demon',
+                    'desc': '地牢的统治者, 兼具多种抗性并会召唤大军; 【魔王之心】让它的每次伤害都可能致死'}
 
 
 def build_bosses():

@@ -251,6 +251,7 @@ def forget_skill(player, sid):
         _apply_passive_delta(player, sid, lvl, 0)
     player.skills.remove(sid)
     player.skill_levels.pop(sid, None)
+    player.skill_cooldowns.pop(sid, None)
     return True
 
 

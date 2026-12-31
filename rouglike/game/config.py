@@ -18,8 +18,13 @@ POTION_BUFF_TURNS = 10      # 增益类药剂的持续回合数
 CRIT_CHANCE_CAP = 60
 SKILL_CRIT_DAMAGE_FACTOR = 0.5
 
-# 商店隐藏商品 (圣阶装备 / 隐藏技能 / 隐藏药剂): 单次生成的总概率 (不超过 5%)
-SHOP_HIDDEN_CHANCE = 0.05
+# 商店隐藏商品 (神器装备 / 隐藏技能 / 隐藏药剂): 单次生成的总概率随层数提升, 30 层为 2%
+SHOP_HIDDEN_CHANCE = 0.02       # 隐藏商品概率上限 (30 层时)
+
+
+def shop_hidden_chance(depth):
+    """该层商店出现隐藏商品的概率: 随层数线性提升, 30 层为 2%。"""
+    return SHOP_HIDDEN_CHANCE * max(0, min(30, int(depth))) / 30
 
 # 怪物技能等级 (Lv.1 ~ Lv.30, 等于所在层数):
 #   被动数值 = Lv.1 基础值 × (1 + 0.25 × (等级-1)); 每 10 级有一层额外增强
@@ -34,7 +39,12 @@ SIDEBAR_W = 40              # 右侧栏 (状态 + 日志) 宽度; 终端足够�
 PROMOTION_LEVELS = (5, 12, 20)
 SKILL_REROLL_BASE = 15
 SHOP_REFRESH_BASE = 12
-MAX_SHOP_REFRESHES = 15     # 每层商店最多刷新次数
+MAX_SHOP_REFRESHES = 30     # 商店刷新次数上限 (30 层)
+
+
+def shop_refresh_limit(depth):
+    """该层商店最多可刷新的次数: 1 层 1 次 ... 30 层 30 次 (与层数相同, 上限 30)。"""
+    return max(1, min(MAX_SHOP_REFRESHES, int(depth)))
 
 # 每层可自由行动 (移动/攻击/施法) 的回合数上限; 超过后每回合流失生命与法力
 # (上限不能太少: 正常清怪+逛商店约需 150~350 回合, 因此设为 272 起、每层 +12)

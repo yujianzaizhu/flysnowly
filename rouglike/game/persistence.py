@@ -65,6 +65,7 @@ def save_game(game, path=None):
         'cleared_announced': bool(getattr(game, 'cleared_announced', False)),
         'hazards': [[x, y, turns] for (x, y), turns in sorted(getattr(game, 'hazards', {}).items())],
         'shop': game.shop,
+        'dungeon': getattr(game, 'dungeon', None),
         'messages': [list(m) for m in game.messages],
         'player': dataclasses.asdict(game.player),
         'monsters': [dataclasses.asdict(m) for m in game.monsters],
@@ -116,7 +117,9 @@ def _build_player(raw):
         if sid.startswith('fused_'):
             ensure_fused_skill(sid)
     from .systems import capstone
+    from .systems import equipment as equip_sys
     capstone.refresh_hunt_mods(p)
+    equip_sys.normalize_artifacts(p)      # 旧存档神器: 按品质校正全抗性/神力增幅点数
     return p
 
 
@@ -149,6 +152,7 @@ def _build_game(data):
                         for y, row in enumerate(game.grid)
                         for x, tile in enumerate(row) if tile == HAZARD}
     game.shop = data.get('shop')
+    game.dungeon = data.get('dungeon')
     game.monsters = [_construct(Monster, m) for m in data.get('monsters', [])]
     game.items = [Item(int(it['x']), int(it['y']), it['kind'], int(it.get('value', 0)),
                        payload=it.get('payload')) for it in data.get('items', [])]
@@ -156,6 +160,7 @@ def _build_game(data):
     equip_sys.remove_legacy_mana_shield(game.player, game.items, game.shop)
     game.overlay = None
     game.overlay_queue = deque()
+    game._fresh_cooldowns = set()
     game.death_cause = ''
     game.update_fov()
     return game

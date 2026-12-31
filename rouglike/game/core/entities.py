@@ -71,6 +71,17 @@ class Monster:
     rallied: int = 0               # 被领主/首领召集后的冲刺回合
     kite_cd: int = 0               # 远程走位 (后撤) 的冷却回合
     debuffs: list = field(default_factory=list)   # 玩家技能施加的临时减益 [{key,value,turns}]
+    # ---- 全抗性 / 神力增幅 / 致死判定 / 隐身 (魔王与副本怪物) ----
+    all_res: int = 0               # 全抗性: 受到的所有伤害 -X%, 负面判定几率 -X 百分点
+    divine_amp: int = 0            # 神力增幅: 伤害 +X%, 判定几率 +X 百分点, 增益 +X%
+    execute_chance: int = 0        # 致死判定: 每次造成伤害时有 X% 概率直接致死
+    stealth: bool = False          # 隐身: 只有在玩家攻击范围内才会显身
+    dungeon: str = ''              # 所属副本 id (副本怪物; 普通怪物为空)
+    legend_cls: str = ''           # 副本怪物对应的职业 / 满阶职业 id (用于镜像掉落与图鉴)
+    home_x: int = 0                # 游荡区域中心 (遗失战场首领在出生点附近游荡)
+    home_y: int = 0
+    patrol_radius: int = 0         # 游荡半径 (>0 时会在 home 周围随机游荡, 警戒范围 = 视野范围)
+    divine_bloom: int = 0          # 神性绽放层数 (同层首领被击败时其余首领永久叠加)
 
     def eff(self, key):
         """某项抗性/闪避在临时减益后的实际值 (最低 0)。"""
@@ -125,6 +136,7 @@ class Player:
     dot_dmg: int = 0
     hp_regen_acc: float = 0.0                          # 小数回血累积
     mp_regen_acc: float = 0.0                          # 小数回蓝累积
+    skill_cooldowns: dict = field(default_factory=dict)  # 主动技能 id -> 剩余冷却回合
     # ---- 三转满层职业技能状态 ----
     capstone_state: dict = field(default_factory=dict)  # 技能 id -> {charge, cd, proficiency, divinity, empowered}
     capstone_mods: dict = field(default_factory=dict)   # 狂猎神力等动态加成 (差值同步到 mods)
@@ -146,6 +158,14 @@ class Player:
             if d['key'] == key:
                 value -= d['value']
         return value
+
+    def all_res(self):
+        """全抗性 (神器提供, 每件 10): 受到的所有伤害 -X%, 负面判定几率 -X 百分点。"""
+        return max(0, int(round(self.mod('all_res'))))
+
+    def divine_amp(self):
+        """神力增幅 (神器提供, 每件 10): 伤害 +X%, 对敌判定几率 +X 百分点, 增益效果/持续 +X%。"""
+        return max(0, int(round(self.mod('divine_amp'))))
 
     # ---------- 属性系统 ----------
 

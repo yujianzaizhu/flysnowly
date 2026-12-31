@@ -121,7 +121,9 @@ class LifecycleTest(unittest.TestCase):
         atk_before = boss.atk
         g._monster_attack(boss)
         self.assertTrue(boss.enraged)
-        self.assertEqual(boss.atk, int(atk_before * 1.35))
+        # 魔王的【魔王之心】带 10 点神力增幅: 增益效果 +10% (狂暴 35% → 38.5%)
+        enrage_pct = 35 * (100 + boss.divine_amp) / 100
+        self.assertEqual(boss.atk, int(atk_before * (1 + enrage_pct / 100)))
 
     def test_win_by_killing_boss(self):
         g = Game(seed=8)

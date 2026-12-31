@@ -6,6 +6,7 @@ import sys
 
 from . import persistence as save
 from .game import QUIT_KEY, Game
+from .systems import equipment as equip_sys
 from .systems import leaderboard
 from .ui import terminal
 from .ui.render import render_continue, render_screen, render_title
@@ -99,6 +100,8 @@ def main(argv=None):
             save.clear_save(save_path)         # 死亡 / 通关: 本局存档结束
             if result == 'won':
                 name = prompt_signature(game)
+                # 通关后: 所有神器的英雄后缀改为玩家署名
+                equip_sys.rename_artifacts(game.player, name)
                 entry, board = leaderboard.record_win(game, name)
                 terminal.draw(render_screen(game, end='won', entry=entry, leaderboard=board))
             else:

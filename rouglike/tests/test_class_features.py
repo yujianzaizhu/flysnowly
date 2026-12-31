@@ -139,6 +139,7 @@ class ClassFeatureSkillTest(unittest.TestCase):
         g.monsters[0].x, g.monsters[0].y = 1, 1
         g.visible.clear()
         p.mp = 200
+        p.skill_cooldowns.clear()          # 主动技能有冷却: 清除后再次施放
         g.step('1')
         self.assertIn('远处怪', g.player.bestiary)
 

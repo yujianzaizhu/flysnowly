@@ -3,8 +3,9 @@
 
 from ..config import (SKILL_EVOLVE_COST_UP, SKILL_EVOLVE_LEVELS, SKILL_LEVEL_GROWTH,
                       STATUS_TURN_BONUS)
+from ..data.classes import CLASSES, class_tier
 from ..data.skills import (BOOL_BUFF_KEYS, DMG_LABELS, ELEMENT_LABELS, FLOAT_MODS, MOD_LABELS,
-                           SKILLS, describe_mods)
+                           SKILL_CD_BASE, SKILLS, describe_mods, fused_parent_ids)
 
 TARGET_LABELS = {
     'strike': '对相邻敌人',
@@ -166,6 +167,52 @@ def passive_mods(sid, level):
 def evolve_steps(level):
     """已达成的质变次数 (技能等级达到 3/6/9 各一次)。"""
     return sum(1 for m in SKILL_EVOLVE_LEVELS if level >= m)
+
+
+# ---------------- 主动技能冷却 (低/高级/终级技能 cd 1/2/3, 满级后 -1) ----------------
+
+def skill_owner_class(sid):
+    """技能所属职业 id (无职业归属时返回 None)。"""
+    sk = SKILLS.get(sid)
+    if not sk:
+        return None
+    if sk.get('cls'):
+        return sk['cls']
+    for cid, cls in CLASSES.items():
+        if sid in cls.get('skills', ()) or sid in cls.get('special', ()):
+            return cid
+    return None
+
+
+def skill_tier(sid):
+    """主动技能品阶: low 低级 (通用/基础职业) / high 高级 (二阶职业) / ultimate 终级 (三转/满层)。"""
+    sk = SKILLS.get(sid)
+    if not sk:
+        return 'low'
+    cat = sk.get('cat', 'class')
+    if cat == 'capstone':
+        return 'ultimate'
+    if cat == 'fused':
+        parents = fused_parent_ids(sid)
+        return skill_tier(parents[0]) if parents else 'high'
+    if cat in ('generic', 'race'):
+        return 'low'
+    owner = skill_owner_class(sid)
+    tier = class_tier(owner) if owner else 1
+    if tier >= 3:
+        return 'ultimate'
+    return 'high' if tier == 2 else 'low'
+
+
+def skill_cooldown(sid, level, max_level=None):
+    """主动技能的冷却回合数: 低级/高级/终级 = 1/2/3 回合, 满级后各 -1 回合 (被动返回 0)。"""
+    sk = SKILLS.get(sid)
+    if not sk or sk.get('type') != 'active':
+        return 0
+    base = SKILL_CD_BASE.get(skill_tier(sid), 1)
+    if max_level is not None and level >= max_level:
+        return max(0, base - 1)
+    return base
 
 
 def skill_cost(sid, level):

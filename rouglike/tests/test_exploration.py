@@ -21,25 +21,36 @@ def _open_arena(game, cx=10, cy=10, half=3):
 
 
 class ShopRefreshLimitTest(unittest.TestCase):
-    def test_refresh_capped_at_fifteen_per_shop(self):
-        self.assertEqual(MAX_SHOP_REFRESHES, 15)
+    def test_refresh_limit_equals_depth(self):
+        from game.config import shop_refresh_limit
+        self.assertEqual([shop_refresh_limit(d) for d in (1, 5, 15, 30)], [1, 5, 15, 30])
+        self.assertEqual(MAX_SHOP_REFRESHES, 30)
+        for depth in (1, 5):
+            self.assertTrue(shop_sys.can_refresh(0, depth))
+            self.assertEqual(shop_sys.refresh_remaining(0, depth), depth)
+            self.assertFalse(shop_sys.can_refresh(depth, depth))
+            self.assertEqual(shop_sys.refresh_remaining(depth, depth), 0)
+
+    def test_refresh_capped_by_depth_per_shop(self):
+        depth = 5
         g = Game(seed=1)
+        g.new_level(depth)
         p = g.player
         p.gold = 10 ** 7
         g._open_shop()
         ov = g.overlay
-        self.assertTrue(shop_sys.can_refresh(0))
-        self.assertEqual(shop_sys.refresh_remaining(0), 15)
-        for i in range(MAX_SHOP_REFRESHES):
-            self.assertTrue(shop_sys.can_refresh(ov['refreshes']), i)
+        limit = shop_sys.refresh_remaining(0, depth)
+        self.assertEqual(limit, depth)
+        for i in range(limit):
+            self.assertTrue(shop_sys.can_refresh(ov['refreshes'], g.depth), i)
             g.step('r')
             self.assertEqual(ov['refreshes'], i + 1)
-        self.assertFalse(shop_sys.can_refresh(ov['refreshes']))
-        self.assertEqual(shop_sys.refresh_remaining(ov['refreshes']), 0)
+        self.assertFalse(shop_sys.can_refresh(ov['refreshes'], g.depth))
+        self.assertEqual(shop_sys.refresh_remaining(ov['refreshes'], g.depth), 0)
         gold0 = p.gold
         stock0 = [it['name'] for it in ov['stock']]
-        g.step('r')                          # 第 16 次: 被拒绝, 不扣钱, 不刷新
-        self.assertEqual(ov['refreshes'], MAX_SHOP_REFRESHES)
+        g.step('r')                          # 第 6 次: 被拒绝, 不扣钱, 不刷新
+        self.assertEqual(ov['refreshes'], limit)
         self.assertEqual(p.gold, gold0)
         self.assertEqual([it['name'] for it in ov['stock']], stock0)
         self.assertIn('最多刷新', ov['note'])
@@ -53,10 +64,11 @@ class ShopRefreshLimitTest(unittest.TestCase):
         from game.ui.text import strip_ansi
         terminal._COLOR = False
         g = Game(seed=1)
+        g.new_level(7)
         g.player.gold = 9999
         g._open_shop()
         frame = strip_ansi(render.render_screen(g))
-        self.assertIn('余15次', frame)
+        self.assertIn('余7次', frame)
 
 
 class FloorMoveLimitTest(unittest.TestCase):

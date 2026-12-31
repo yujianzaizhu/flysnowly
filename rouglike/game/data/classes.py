@@ -115,3 +115,13 @@ def _build_lineage():
 
 
 CLASS_LINEAGE = _build_lineage()
+
+
+def class_tier(cid):
+    """职业阶位: 1 基础职业 / 2 二阶职业 / 3 三转满阶职业。"""
+    cls = CLASSES.get(cid)
+    if cls is None:
+        return 1
+    if cid in BASE_CLASSES:
+        return 1
+    return 3 if cls.get('grant') else 2

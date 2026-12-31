@@ -327,13 +327,15 @@ MOD_LABELS = {
     # 职业特色: 技能栏上限 / 护甲穿透 / 技能闪避 / 真伤加成 / 物理免疫 / 潜行
     'skill_slots': '技能上限', 'armor_pen': '护甲穿透', 'skill_dodge': '技能闪避',
     'true_dmg_pct': '真实伤害', 'phys_immune': '物理免疫', 'stealth': '潜行',
+    # 神器 (artifact): 全抗性 / 神力增幅
+    'all_res': '全抗性', 'divine_amp': '神力增幅',
 }
 PCT_MODS = {'atk_pct', 'hp_pct', 'crit', 'crit_mult', 'dodge', 'dmg_reduce', 'spell_pct',
             'lifesteal_kill', 'lifesteal_hit', 'mana_shield', 'thorns', 'execute',
             'df_pct', 'mp_pct', 'stun_chance', 'fov_pct', 'spell_crit', 'burn_chance',
             'hp_regen_pct', 'combo_chance', 'mp_on_kill_pct', 'skill_crit',
             'hit', 'phys_pen', 'magic_pen', 'elem_pen', 'refract_resist', 'reflect_resist',
-            'armor_pen', 'skill_dodge', 'true_dmg_pct'}
+            'armor_pen', 'skill_dodge', 'true_dmg_pct', 'all_res', 'divine_amp'}
 # 开关型状态 (值不随等级缩放, 只延长持续回合): 物理免疫 / 潜行
 BOOL_BUFF_KEYS = {'phys_immune', 'stealth'}
 # 小数型修正 (装备回蓝/回血等下调到 0.2 倍后以小数累积)
@@ -352,7 +354,7 @@ def new_mods():
         'strength': 0, 'dexterity': 0, 'intellect': 0, 'hp': 0, 'magic': 0, 'skill_crit': 0,
         'hit': 0, 'phys_pen': 0, 'magic_pen': 0, 'elem_pen': 0, 'refract_resist': 0,
         'reflect_resist': 0, 'skill_slots': 0, 'armor_pen': 0, 'skill_dodge': 0,
-        'true_dmg_pct': 0,
+        'true_dmg_pct': 0, 'all_res': 0, 'divine_amp': 0,
     }
 
 
@@ -381,6 +383,11 @@ for _sk in SKILLS.values():
     _sk.setdefault('cat', 'class')
     if _sk['type'] == 'active':
         _sk.setdefault('dmg_type', 'magic' if _sk.get('spell') else 'physical')
+
+# ---------------- 主动技能冷却 ----------------
+# 低级技能 (通用 / 基础职业) cd 1 回合, 满级后 0 回合;
+# 高级技能 (二阶职业) cd 2 回合, 满级 1 回合; 终级技能 (三转满阶 / 满层职业技能) cd 3 回合, 满级 2 回合
+SKILL_CD_BASE = {'low': 1, 'high': 2, 'ultimate': 3}
 
 GENERIC_SKILLS = {
     'g_sharp': {'name': '武器精通', 'type': 'passive', 'cat': 'generic', 'mods': {'atk': 3},

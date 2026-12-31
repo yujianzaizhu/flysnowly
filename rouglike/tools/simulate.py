@@ -67,6 +67,8 @@ def skill_usable(game, sid, adj):
     sk = SKILLS[sid]
     if sk['type'] != 'active':
         return False
+    if p.skill_cooldowns.get(sid, 0) > 0:
+        return False
     lvl = progression.skill_level(p, sid)
     eff = skill_sys.effective_skill(sid, lvl)
     if p.mp < eff.get('cost', 0):
@@ -287,7 +289,8 @@ def run_game(seed, max_steps=200000):
                 digit = shop_buy_digit(game, ov)
                 if digit:
                     game.step(digit)
-                elif (SHOP_REFRESH and shop_sys.can_refresh(ov['refreshes']) and ov['refreshes'] < 8
+                elif (SHOP_REFRESH and shop_sys.can_refresh(ov['refreshes'], game.depth)
+                      and ov['refreshes'] < 8
                       and game.player.gold >= shop_sys.refresh_cost(game.depth, ov['refreshes']) + 120):
                     game.step('r')           # 有闲钱时刷新商品, 寻找更好的装备/技能
                 elif id(ov) not in forge_tried and forge_digit(game, shop_sys.forge_options(game.player)):
@@ -310,6 +313,8 @@ def run_game(seed, max_steps=200000):
                 game.step('q')
             elif ov['type'] == 'sell':
                 game.step('q')
+            elif ov['type'] == 'portal':
+                game.step('2')               # 模拟 Bot 不进入副本 (保持主流程数据可比)
             elif ov['type'] == 'class':
                 opts = ov['options']
                 game.step(str((seed + ov['lvl']) % len(opts) + 1))
