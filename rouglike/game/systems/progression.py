@@ -90,24 +90,35 @@ def skill_cap(player):
     return MAX_SKILLS + max(0, int(player.mod('skill_slots')))
 
 
-def ordered_skills(player):
-    """人物属性面板的技能展示顺序: 职业特色技能 → 职业本命/三转满层/专属技能 → 融合技能
-    → 隐藏/种族技能 → 通用技能 (同组内保持学习顺序)。"""
+_CLASS_SIDE_CATS = ('class', 'heart', 'capstone', 'hidden', 'fused')
+SKILL_GROUP_TITLES = ('职业·主动', '职业·被动', '通用·主动', '通用·被动')
+
+
+def skill_display_groups(player):
+    """人物属性面板的技能分组 [(分组标题, [技能 id, ...]), ...] (空分组不返回)。
+
+    职业技能 (专属/本命/满层/隐藏/融合) 与通用技能 (通用/种族) 各自按 主动 / 被动 分开;
+    组内职业特色技能排最前, 其余保持学习顺序。
+    """
     special = set(CLASSES.get(player.cls or '', {}).get('special', ()))
+    buckets = {title: [] for title in SKILL_GROUP_TITLES}
+    for sid in player.skills:
+        sk = SKILLS.get(sid, {})
+        offset = 0 if sk.get('cat', 'class') in _CLASS_SIDE_CATS else 2
+        buckets[SKILL_GROUP_TITLES[offset + (0 if sk.get('type') == 'active' else 1)]].append(sid)
+    out = []
+    for title in SKILL_GROUP_TITLES:
+        sids = buckets[title]
+        if not sids:
+            continue
+        sids.sort(key=lambda sid: 0 if sid in special else 1)
+        out.append((title, sids))
+    return out
 
-    def rank(sid):
-        cat = SKILLS.get(sid, {}).get('cat', 'class')
-        if sid in special:
-            return 0
-        if cat in ('heart', 'capstone', 'class'):
-            return 1
-        if cat == 'fused':
-            return 2
-        if cat in ('hidden', 'race'):
-            return 3
-        return 4
 
-    return sorted(player.skills, key=rank)
+def ordered_skills(player):
+    """人物属性面板的技能展示顺序 (分组展平)。"""
+    return [sid for _title, sids in skill_display_groups(player) for sid in sids]
 
 
 def heart_skill_for_class(class_id):

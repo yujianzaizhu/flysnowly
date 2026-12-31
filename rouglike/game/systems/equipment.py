@@ -15,7 +15,7 @@ _SCORE_WEIGHTS = {
     'atk': 10, 'atk_pct': 3, 'df': 6, 'df_pct': 2, 'hp_pct': 5, 'max_mp': 1, 'mp_pct': 1,
     'crit': 3, 'crit_mult': 1.2, 'dodge': 3, 'dmg_reduce': 4, 'spell_pct': 3,
     'lifesteal_kill': 2, 'mp_regen': 2, 'thorns': 1, 'execute': 1, 'hp_regen': 3,
-    'lifesteal_hit': 2, 'mana_shield': 1.5, 'strength': 12, 'dexterity': 12, 'intellect': 12,
+    'lifesteal_hit': 2, 'strength': 12, 'dexterity': 12, 'intellect': 12,
     'magic': 8, 'hp': 1, 'skill_crit': 3, 'hit': 8,
 }
 # 小数型词缀 (回血/回蓝类): 缩放后保留 2 位小数, 不强制取整为 1
@@ -295,6 +295,36 @@ def equip_item(player, item):
     _add_mods(player, item['mods'], +1)
     refresh_set_bonus(player)
     return old
+
+
+def strip_affix(item, key):
+    """从单件装备的 mods / base_mods 中移除一条词缀; 返回该装备 mods 上移除的数值。"""
+    if not isinstance(item, dict):
+        return 0
+    removed = (item.get('mods') or {}).pop(key, 0) or 0
+    base = item.get('base_mods')
+    if isinstance(base, dict):
+        base.pop(key, None)
+    return removed
+
+
+def remove_legacy_mana_shield(player, floor_items=(), shop=None):
+    """兼容旧存档: 装备词缀不再提供「魔力护盾」(现仅法师技能提供)。
+
+    从玩家已穿戴/背包/地面/商店里的旧装备中剔除 mana_shield 词缀,
+    并把已穿戴部分占用的加成从 player.mods 扣回 (技能提供的部分保留)。
+    """
+    removed = sum(strip_affix(item, 'mana_shield') for item in player.equipment.values())
+    if removed:
+        player.mods['mana_shield'] = max(0, player.mods.get('mana_shield', 0) - removed)
+    for item in player.bag_items:
+        strip_affix(item, 'mana_shield')
+    for it in floor_items:
+        strip_affix(getattr(it, 'payload', it), 'mana_shield')
+    for entry in (shop or {}).get('stock') or []:
+        if isinstance(entry, dict) and entry.get('kind') == 'equipment' and entry.get('item'):
+            if strip_affix(entry['item'], 'mana_shield'):
+                entry['desc'] = mods_text(entry['item'])
 
 
 def can_forge(item):

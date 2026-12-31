@@ -152,6 +152,8 @@ def _build_game(data):
     game.monsters = [_construct(Monster, m) for m in data.get('monsters', [])]
     game.items = [Item(int(it['x']), int(it['y']), it['kind'], int(it.get('value', 0)),
                        payload=it.get('payload')) for it in data.get('items', [])]
+    from .systems import equipment as equip_sys
+    equip_sys.remove_legacy_mana_shield(game.player, game.items, game.shop)
     game.overlay = None
     game.overlay_queue = deque()
     game.death_cause = ''

@@ -114,6 +114,28 @@ class SaveLoadTest(unittest.TestCase):
         self.assertEqual([(m.x, m.y, m.hp) for m in g1.monsters],
                          [(m.x, m.y, m.hp) for m in g2.monsters])
 
+    def test_legacy_equipment_mana_shield_affix_is_stripped_on_load(self):
+        from game.systems import equipment as equip_sys
+        g = self._play_some(seed=5)
+        p = g.player
+        g._learn_skill('mana_shield')              # 技能提供的 50% 魔力护盾应保留
+        item = equip_sys.generate_equipment(g.rng, 3, tier='epic', slot='armor')
+        item['base_mods']['mana_shield'] = 4
+        equip_sys.recalc(item)
+        equip_sys.equip_item(p, item)
+        bag_item = equip_sys.generate_equipment(g.rng, 3, tier='epic', slot='shoes')
+        bag_item['base_mods']['mana_shield'] = 3
+        equip_sys.recalc(bag_item)
+        p.bag_items.append(bag_item)
+        self.assertEqual(p.mods['mana_shield'], 54)
+        self.assertTrue(save.save_game(g, self.path))
+
+        lp = save.load_game(self.path).player
+        for it in (lp.equipment['armor'], lp.bag_items[0]):
+            self.assertNotIn('mana_shield', it['mods'])
+            self.assertNotIn('mana_shield', it['base_mods'])
+        self.assertEqual(lp.mods['mana_shield'], 50)     # 只扣掉已穿戴装备的 4%, 技能 50% 保留
+
     def test_save_keeps_shop_and_equipment_state(self):
         g = self._play_some(seed=5)
         p = g.player

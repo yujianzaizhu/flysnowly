@@ -127,6 +127,14 @@ class EquipmentScalingTest(unittest.TestCase):
             self.assertIn(key, AFFIX_POOL)
         self.assertTrue(set(FLOAT_MODS) & set(PCT_MODS))
 
+    def test_equipment_never_rolls_mana_shield(self):
+        # 魔力护盾只来自法师技能 (mana_shield / arcane_body), 装备词缀不再提供
+        self.assertNotIn('mana_shield', AFFIX_POOL)
+        rng = random.Random(11)
+        for _ in range(200):
+            item = equip_sys.generate_equipment(rng, 30)
+            self.assertNotIn('mana_shield', item['mods'])
+
 
 class DamageTypeTest(unittest.TestCase):
     def _arena_with(self, game, df=0, **kw):
@@ -237,6 +245,20 @@ class RangedAttackTest(unittest.TestCase):
         loss = 5000 - resistant.hp
         self.assertGreater(loss, 0)
         self.assertLess(loss, p.magic)        # 被魔法抗性削减
+
+    def test_ranged_key_aliases_from_chinese_ime(self):
+        # 中文输入法下按 ~ 键会输入间隔号「·」; 全角模式下是「～」/「｀」
+        for key in ('`', '·', '～', '｀'):
+            g = Game(seed=9)
+            _promote(g, 3)                      # 游侠
+            p = g.player
+            _open_arena(g, cx=10, cy=10, half=6)
+            target = Monster(13, 10, '木桩', 'o', 'yellow', 500, 500, 1, 0, 1)   # 距离 3
+            g.monsters = [target]
+            g.visible = {(target.x, target.y), (p.x, p.y)}
+            g.rng = random.Random(0)
+            g.step(key)
+            self.assertLess(target.hp, 500, key)
 
     def test_warrior_can_only_melee(self):
         g = Game(seed=11)

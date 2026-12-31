@@ -66,11 +66,12 @@ SLOT_MAIN_STATS = {
 # 附加词缀池 (白银·普通 基准值)
 # 回血/回蓝类词缀 (hp_regen / mp_regen / lifesteal_* / mp_on_kill_pct) 数值为调整前的 0.2 倍左右
 REGEN_SCALE = 0.2
+# 注意: 魔力护盾 (mana_shield) 只来自法师技能「魔力护盾 / 奥术之躯」, 不进入装备词缀池
 AFFIX_POOL = {
     'atk': 1, 'df': 1, 'hp_pct': 3, 'max_mp': 5, 'crit': 3, 'crit_mult': 6,
     'dodge': 2, 'dmg_reduce': 3, 'spell_pct': 4, 'lifesteal_kill': 3 * REGEN_SCALE,
     'mp_regen': 1 * REGEN_SCALE, 'atk_pct': 3, 'thorns': 5, 'execute': 8,
-    'hp_regen': 1 * REGEN_SCALE, 'lifesteal_hit': 2 * REGEN_SCALE, 'mana_shield': 3,
+    'hp_regen': 1 * REGEN_SCALE, 'lifesteal_hit': 2 * REGEN_SCALE,
     # 属性词缀 (力量/敏捷/智力, 生成时再乘以 ATTR_AFFIX_SCALE) 与 法伤 / 技能暴击 / 命中
     'strength': 1, 'dexterity': 1, 'intellect': 1, 'magic': 1, 'skill_crit': 2, 'hit': 2,
 }

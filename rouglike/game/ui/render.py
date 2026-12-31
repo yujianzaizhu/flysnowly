@@ -482,9 +482,12 @@ def _skill_block_lines(p, sid):
     else:
         color, head = 'bright_green', f'  [被动] {sk["name"]} Lv.{lvl}/{top}'
     lines = [c(head, color, bold=True)]
-    effect = skill_sys.describe_skill(sid, lvl, range_bonus=p.mod('skill_range'))
+    effect = skill_sys.describe_skill(sid, lvl, range_bonus=p.mod('skill_range'), with_evolve=False)
     color2 = 'bright_magenta' if cat in ('heart', 'capstone') else 'white'
     lines.extend(_panel_text(effect, color2, width=MAP_W - 4, indent='      '))
+    for milestone, note in skill_sys.evolution_notes(sid, lvl):
+        lines.extend(_panel_text(f'质变 Lv.{milestone}: {note}', 'bright_yellow',
+                                 width=MAP_W - 4, indent='      '))
     if cat == 'capstone':
         lines.extend(_panel_text(capstone_text(p, sid), 'bright_yellow', width=MAP_W - 4, indent='      '))
     return lines
@@ -591,8 +594,10 @@ def _character_skill_lines(game):
         return [c('  技能: 升到 5 级后转职学习技能', 'gray')]
     lines = [c(f'  技能 ({progression.skill_slots_used(p)}/{progression.skill_cap(p)}) 当前等级效果:',
                'bright_white', bold=True)]
-    for sid in progression.ordered_skills(p):
-        lines.extend(_skill_block_lines(p, sid))
+    for title, sids in progression.skill_display_groups(p):
+        lines.append(c(f'  ── {title} ({len(sids)}) ──', 'bright_cyan', bold=True))
+        for sid in sids:
+            lines.extend(_skill_block_lines(p, sid))
     return lines
 
 

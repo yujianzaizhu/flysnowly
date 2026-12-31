@@ -275,8 +275,8 @@ def _apply_evolve(eff, sk, milestone):
     eff.setdefault('evolve_notes', []).append(f'Lv.{milestone} 质变: {text}')
 
 
-def evolutions(sid, level):
-    """技能已达成的质变列表 [(等级, 说明文本), ...]。"""
+def evolution_notes(sid, level):
+    """技能已达成的质变 [(等级, 说明), ...] (说明不含 'Lv.N 质变: ' 前缀)。"""
     sk = SKILLS.get(sid)
     if not sk:
         return []
@@ -287,14 +287,21 @@ def evolutions(sid, level):
         if sk['type'] == 'passive':
             if sk.get('cat') == 'capstone':
                 continue
-            out.append((milestone, f'Lv.{milestone} 质变: {PASSIVE_EVOLVE_TEXT.get(milestone, "")}'))
+            out.append((milestone, PASSIVE_EVOLVE_TEXT.get(milestone, '')))
         else:
             probe = {'type': 'active', 'kind': sk.get('kind'), 'dmg_type': sk.get('dmg_type'),
                      'mult': sk.get('mult', 1.0), 'buffs': list(scale_buffs(sk.get('buffs', ()), level)),
                      'debuff': sk.get('debuff'), 'evolve_notes': []}
             _apply_evolve(probe, sk, milestone)
-            out.append((milestone, probe['evolve_notes'][-1]))
+            prefix = f'Lv.{milestone} 质变: '
+            note = probe['evolve_notes'][-1]
+            out.append((milestone, note[len(prefix):] if note.startswith(prefix) else note))
     return out
+
+
+def evolutions(sid, level):
+    """技能已达成的质变列表 [(等级, 'Lv.N 质变: 说明'), ...]。"""
+    return [(m, f'Lv.{m} 质变: {note}') for m, note in evolution_notes(sid, level)]
 
 
 def effective_skill(sid, level):
@@ -345,8 +352,11 @@ def skill_type_label(sk):
     return label
 
 
-def describe_skill(sid, level=1, range_bonus=0):
-    """技能在当前等级下的效果描述 (数值随等级与关键等级质变换算)。"""
+def describe_skill(sid, level=1, range_bonus=0, with_evolve=True):
+    """技能在当前等级下的效果描述 (数值随等级与关键等级质变换算)。
+
+    with_evolve=False 时不拼接质变说明 (调用方自行把质变单独成行显示)。
+    """
     sk = SKILLS.get(sid)
     if not sk:
         return ''
@@ -356,8 +366,9 @@ def describe_skill(sid, level=1, range_bonus=0):
                  if v and k not in _HIDDEN_MOD_KEYS]
         if sk.get('extra'):
             parts.append(sk['extra'])
-        for _m, text in evolutions(sid, level):
-            parts.append(text)
+        if with_evolve:
+            for _m, text in evolutions(sid, level):
+                parts.append(text)
         return ', '.join(p for p in parts if p) or sk.get('desc', '')
 
     eff = effective_skill(sid, level)
@@ -414,8 +425,9 @@ def describe_skill(sid, level=1, range_bonus=0):
         parts.append(f'消耗 1 点神力, 下一击 +{eff.get("empower_pct", 50)}% 伤害')
     if eff.get('mp_refund'):
         parts.append(f'回复 {eff["mp_refund"]} 法力')
-    for note in eff.get('evolve_notes', ()):
-        parts.append(note)
+    if with_evolve:
+        for note in eff.get('evolve_notes', ()):
+            parts.append(note)
     target = TARGET_LABELS.get(kind)
     dmg_label = skill_type_label(sk)
     prefix = f'[{dmg_label}] ' + (f'{target}: ' if target else '')

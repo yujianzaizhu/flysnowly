@@ -13,6 +13,7 @@ Game 只负责维护状态并把规则组合起来:
 """
 
 import random
+import unicodedata
 from collections import deque
 
 from .config import (FLOOR, FOV_RADIUS, HAZARD, HAZARD_DMG_PCT, HAZARD_TURNS, LOG_LINES, MAP_H, MAP_W,
@@ -51,7 +52,8 @@ OVERLAY_BAG = 'bag'
 OVERLAY_SELL = 'sell'
 OVERLAY_REPLACE = 'replace'
 OVERLAY_FUSION = 'fusion'   # 法师满层职业技能「技能融合」: 选 1 职业技能 + 1 非职业技能
-RANGED_KEYS = ('~', '`')   # 远程普通攻击 (游侠 / 法师)
+# 远程普通攻击 (游侠 / 法师): ~ 或 `; 中文输入法下按 ~ 键会输入间隔号「·」, 全角「～」「｀」由 NFKC 归一化
+RANGED_KEYS = ('~', '`', '·')
 
 
 def _digit_slot(k):
@@ -344,6 +346,8 @@ class Game:
         if key in (QUIT_KEY, '\x03'):
             self.status = 'quit'
             return self.status
+        if len(key) == 1:
+            key = unicodedata.normalize('NFKC', key)   # 中文/全角输入 (～ ｀ １ ｑ ＞ 等) 归一化为半角
         if self.overlay is not None:
             self._handle_overlay(key)
             return self.status
